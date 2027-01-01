@@ -1,6 +1,6 @@
 # BlackBerry KEY2 · Athena
 
-Experiments with iOS on the Snapdragon 660 BlackBerry KEY2 (BBF100, 64 GB). **Earlier hosted builds reached the Home Screen on a physical KEY2. Native boot is still at the storage stage.** This repository contains source, patches and tests. Boot images, Apple system files, device firmware and installation kits are excluded.
+Experiments with iOS on the Snapdragon 660 BlackBerry KEY2 (BBF100, 64 GB). **Earlier hosted builds reached the Home Screen on a physical KEY2.** This repository contains source, patches and tests. Boot images, Apple system files, device firmware and installation kits are excluded.
 
 ## Device results
 
@@ -9,9 +9,8 @@ Experiments with iOS on the Snapdragon 660 BlackBerry KEY2 (BBF100, 64 GB). **Ea
 | Hosted iOS 16.5 (20F66) | 42Q3Z | The retail phone reached Home after restoring the guest display size to 1080 × 1700 on a copy of Data. | Repeat the cold boot and measure time to first interaction. |
 | Hosted iOS 16.5 | 43B | Home appeared. Swiping felt slower than on 42Q3Z in the tester’s comparison. | Measure input latency and frame delivery under the same conditions. |
 | Hosted iOS 16.5 | [43G](experiments/43g/README.md) | The retail phone accepted the boot image. The screen stayed dark on retry. | Confirm Home and collect evidence of compositor work on Adreno 512. |
-| Native iOS 16.7.16 (20H392) | SR01, separate local build | XNU displayed its console at 1080 × 1620 and detected the microSD card. It reported no partition table, then stopped at `sdroot0 unavailable`. | Verify that XNU finds the root partition on a prepared card. Native Home remains unconfirmed. |
 
-These are observations from individual test runs. The 1080 × 1700 guest setting belongs to the hosted experiment. The physical panel is 1080 × 1620. The separate SR01 build and its card image are outside this repository.
+These are observations from individual test runs. The 1080 × 1700 guest setting belongs to the hosted experiment. The physical panel is 1080 × 1620.
 
 ## Hosted iOS 16.5 · Adreno 512
 
@@ -64,7 +63,7 @@ The second suite reads only the RAM and CPU records plus selected QEMU text logs
 
 ## Native port plan
 
-The board library uses [Osborn](https://github.com/Dreaminko/osborn-ios16/tree/4e9dc35e1a77ee2a86582c99e15aa3e6a5f4a365) as its primary native design reference. The separate SR01 device experiment draws on [sanrobin/ios-lavender](https://github.com/sanrobin/ios-lavender). Its XNU 8796, Gold cores, eMMC, MDP5 and A512 are a close match. The repository here has independent history. [REFS.md](REFS.md) records the commits, upstream credits and alternative ports. No Android or vendor code is bundled.
+The board library uses [Osborn](https://github.com/Dreaminko/osborn-ios16/tree/4e9dc35e1a77ee2a86582c99e15aa3e6a5f4a365) as its primary native design reference. Its XNU 8796, Gold cores, eMMC, MDP5 and A512 are a close match. The repository here has independent history. [REFS.md](REFS.md) records the commits, upstream credits and alternative ports. No Android or vendor code is bundled.
 
 1. Confirm the BBF100 variant, current firmware, kernel, OEM setting and temporary boot capability on the intended unit. Exclude KEY2 LE. A custom Android boot and an unlocked loader do not demonstrate temporary boot of this payload. Mu-Silicium support is unconfirmed. No unlock, flash or wipe is part of this project.
 2. Keep the 16 KiB test profile on compatible Gold affinities 0x100 through 0x103. Verify the live entry CPU, 19.2 MHz timer, GICv3, ownership of the RAM window, active DMA and a recovery path before any hardware run. The test interval [0xa4000000, 0xe4000000) avoids the recorded reservations. The Osborn interval overlaps one at 0xeb400000. Neither a gap in a map nor nominal 6 GB capacity grants ownership.
