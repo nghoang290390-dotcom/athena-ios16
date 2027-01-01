@@ -1,0 +1,243 @@
+--- a/kernel/patches/oneios-hosted/gpu/OneiOSGpuChoice.h
++++ b/kernel/patches/oneios-hosted/gpu/OneiOSGpuChoice.h
+@@ -28,7 +28,7 @@
+     ONEIOS_DRM_CONTEXT_MSM = 1,       // VIRTGPU_DRM_CONTEXT_MSM
+     ONEIOS_DRM_CONTEXT_AMDGPU = 2,    // VIRTGPU_DRM_CONTEXT_AMDGPU
+ };
+-enum { ONEIOS_ACCEL_NONE = 0, ONEIOS_ACCEL_ADRENO = 1, ONEIOS_ACCEL_RADEON = 2 };
++enum { ONEIOS_ACCEL_NONE = 0, ONEIOS_ACCEL_ADRENO = 1, ONEIOS_ACCEL_RADEON = 2, ONEIOS_ACCEL_FD512_PROBE = 3 };
+ // Why (for the start's log line).
+ enum {
+     ONEIOS_WHY_3D = 0,               // ADRENO: the host offers 3D (MSM capset or not read)
+@@ -37,6 +37,8 @@
+     ONEIOS_WHY_NOT_MSM,              // NONE: the capset's context type is not MSM and there is no oneios-gpu-amd=1
+     ONEIOS_WHY_AMD,                  // RADEON: oneios-gpu-amd=1 and an AMDGPU capset
+     ONEIOS_WHY_AMD_NOT_AMDGPU,       // NONE: oneios-gpu-amd=1 but no 3D or a capset that is not AMDGPU
++    ONEIOS_WHY_FD512,
++    ONEIOS_WHY_FD512_REJECTED,
+ };
+ 
+ // gpu_state: oneios_gpu3d_state (3: the 3D device is there). context_type: the capset's, 0 not read. metal: the value
+@@ -62,6 +64,43 @@
+     }
+     if (why) *why = w;
+     return kind;
++}
++
++// KEY2 host marker is issued only for a verified 20F66 probe cohort. Fail closed
++// if the host's actual MSM capset disagrees. Offsets from
++// runtime/xnuhost/src/gpu3d_kgsl_svm/uapi.rs, cap::*, ProbeInfo::encode_capset.
++// Read bytes directly, independent of alignment and kernel typedefs.
++static inline unsigned oneios_gpu_le32(const unsigned char *p)
++{
++    return p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
++}
++
++static inline int oneios_gpu_is_fd512(const unsigned char *p, unsigned bytes)
++{
++    return p && bytes >= 160 && oneios_gpu_le32(p) == 2 &&
++           oneios_gpu_le32(p + 16) == ONEIOS_DRM_CONTEXT_MSM &&
++           oneios_gpu_le32(p + 48) == 512 && oneios_gpu_le32(p + 64) == 0x05010200u &&
++           oneios_gpu_le32(p + 68) == 0;
++}
++
++static inline unsigned oneios_gpu_probe_choice(unsigned state, unsigned context, int metal, int amd,
++                                               unsigned marker, int hid16, int matches, unsigned *why)
++{
++    if (!marker) return oneios_gpu_accelerator_choice(state, context, metal, amd, why);
++    const int ready = marker == 1 && state == 3 && context == ONEIOS_DRM_CONTEXT_MSM &&
++                      matches && metal == 0 && amd <= 0 && hid16 == 1;
++    if (why) *why = ready ? ONEIOS_WHY_FD512 : ONEIOS_WHY_FD512_REJECTED;
++    return ready ? ONEIOS_ACCEL_FD512_PROBE : ONEIOS_ACCEL_NONE;
++}
++
++#define ONEIOS_GPU_FD512_BUNDLE "OneiOSFreedrenoGL"
++static inline int oneios_gpu_is_fd_probe(const char *name)
++{
++    static const char probe[] = "key2-fd-probe";
++    if (!name) return 0;
++    for (unsigned i = 0; i < sizeof probe; ++i)
++        if (name[i] != probe[i]) return 0;  // includes terminating NUL
++    return 1;
+ }
+ 
+ // Whether a process name is on a list of the RADEON accelerator's CPU-composition processes (oneios-gpu-amd-cpu):
+@@ -124,6 +163,7 @@
+ // not given).
+ static inline const char *oneios_gpu_gles_bundle_for(unsigned kind, int gl)
+ {
++    if (kind == ONEIOS_ACCEL_FD512_PROBE) return ONEIOS_GPU_FD512_BUNDLE;
+     return kind == ONEIOS_ACCEL_RADEON && gl > 0 ? ONEIOS_GPU_AMD_GLES_BUNDLE : ONEIOS_GPU_GLES_BUNDLE_STOCK;
+ }
+ 
+--- a/kernel/patches/oneios-hosted/gpu/OneiOSGpu.cpp
++++ b/kernel/patches/oneios-hosted/gpu/OneiOSGpu.cpp
+@@ -22,6 +22,7 @@
+ // accelerator on MSM only, and the A56's on AMDGPU with oneios-gpu-amd=1 (gpu/OneiOSGpuChoice.h). Two read-only
+ // queries the host answers as it does for every Metal process's vdrm; a line only when the type is not MSM.
+ #include "DroidVMVirtioGpu.h"
++#include "OneiOSGpuChoice.h"
+ #include <pexpert/pexpert.h>
+ 
+ extern "C" {
+@@ -30,6 +31,7 @@
+ volatile uint32_t oneios_gpu3d_state;
+ // The DRM capset's (capset 6) context_type, read at the start when the state is 3: 1 MSM, 2 AMDGPU; 0 not read.
+ volatile uint32_t oneios_gpu3d_context_type;
++volatile uint32_t oneios_gpu3d_fd512;
+ extern volatile uint64_t droidvm_virtgpu_selftest[14];
+ void oneios_gpu3d_start(void);
+ void oneios_adreno_start(void);
+@@ -59,6 +61,7 @@
+     CapsetAsk ask = {{GetCapset, 0, 0, 0, 0, {}}, CapsetDrm, 0};
+     if (command(&ask, sizeof ask, nullptr, 0, answer, uint32_t(sizeof(Header) + bytes)) ||
+         reinterpret_cast<const Header *>(answer)->type != CapsetOk) return 0;
++    oneios_gpu3d_fd512 = oneios_gpu_is_fd512(answer + sizeof(Header), bytes);
+     uint32_t type;
+     memcpy(&type, answer + sizeof(Header) + 16, sizeof type);
+     return type;
+--- a/kernel/patches/oneios-hosted/gpu/OneiOSAdreno.cpp
++++ b/kernel/patches/oneios-hosted/gpu/OneiOSAdreno.cpp
+@@ -124,11 +124,13 @@
+ // (or none read) without oneios-gpu-amd=1 it is the rule this function had before: the host offers 3D, or
+ // oneios-gpu-metal / droidvm-gpu-metal when given.
+ namespace {
++bool gFdCa20 = false;  // Explicit window-server GLES trial, selected once during GPU start.
+ char gCpuList[256];   // the RADEON accelerator's CPU-composition processes (oneios-gpu-amd-cpu)
+ int gGl = -1;          // oneios-gpu-amd-gl (-1 not given)
+ }
+ extern "C" {
+ volatile uint32_t oneios_gpu_accelerator, oneios_gpu_accelerator_why, oneios_gpu_accelerator_decided;
++extern volatile uint32_t oneios_gpu3d_fd512;
+ extern volatile uint32_t oneios_gpu3d_context_type;            // OneiOSGpu.cpp
+ }
+ static uint32_t acceleratorKind(void)
+@@ -141,7 +143,16 @@
+     value = 0;
+     if (PE_parse_boot_argn("oneios-gpu-amd", &value, sizeof value)) amd = value != 0;
+     unsigned why = 0;
+-    const unsigned kind = oneios_gpu_accelerator_choice(oneios_gpu3d_state, oneios_gpu3d_context_type, metal, amd, &why);
++    // Marker reserved for the hosted KEY2 SHM bench with a GL probe bundle.
++    uint32_t marker = 0, hid16 = 0;
++    PE_parse_boot_argn("oneios-key2-fd20", &marker, sizeof marker);
++    if (marker) PE_parse_boot_argn("oneios-hid16", &hid16, sizeof hid16);
++    const unsigned kind = oneios_gpu_probe_choice(oneios_gpu3d_state, oneios_gpu3d_context_type, metal, amd,
++                                                  marker, hid16 == 1, oneios_gpu3d_fd512, &why);
++    // The CA flag never publishes a device alone. Keep all FD512 discovery checks and the normal open checks.
++    uint32_t ca20 = 0;
++    gFdCa20 = kind == ONEIOS_ACCEL_FD512_PROBE &&
++              PE_parse_boot_argn("oneios-key2-ca20", &ca20, sizeof ca20) && ca20 == 1;
+     if (kind == ONEIOS_ACCEL_RADEON && !PE_parse_boot_argn("oneios-gpu-amd-cpu", gCpuList, int(sizeof gCpuList - 1)))
+         strlcpy(gCpuList, ONEIOS_GPU_AMD_CPU_DEFAULT, sizeof gCpuList);
+     value = 0;
+@@ -173,6 +184,22 @@
+ bool oneios_gpu_discovery_hidden_here(void);
+ void oneios_gpu_context_made(uint32_t context, uint32_t capset);
+ }
++static bool fdProbe(void)
++{
++    return oneios_gpu_accelerator_decided && oneios_gpu_accelerator == ONEIOS_ACCEL_FD512_PROBE;
++}
++
++// Return the exact client for diagnostics. This is a selection filter, not proof of identity.
++static const char *fdProcess(void)
++{
++    char name[33] = {};
++    proc_selfname(name, sizeof name);
++    if (oneios_gpu_is_fd_probe(name)) return "key2-fd-probe";
++    static const char compositor[] = "backboardd";
++    // Compare the terminating NUL too. A prefix, suffix or command alias cannot match.
++    return gFdCa20 && memcmp(name, compositor, sizeof compositor) == 0 ? compositor : nullptr;
++}
++
+ static bool radeon(void) {return oneios_gpu_accelerator_decided && oneios_gpu_accelerator == ONEIOS_ACCEL_RADEON;}
+ // MetalPluginName and MetalPluginClassName (K3, docs/a56-gpu.md): Metal loads /System/Library/Extensions/<name>.bundle
+ // (0031's union shows the Data seed's folder there) and makes the device with [[class alloc] initWithAcceleratorPort:].
+@@ -180,10 +207,21 @@
+ const char *oneios_gpu_metal_class(void) {return radeon() ? "OneiOSRadeonMetalDevice" : "NativeAdrenoMetalDevice";}
+ // IOGLESBundleName (OneiOSGpuChoice.h oneios_gpu_gles_bundle_for): OneiOSRadeonGL on the A56's accelerator with
+ // oneios-gpu-amd-gl=1, else AppleMetalGLRenderer as before.
+-const char *oneios_gpu_gles_bundle(void) {return oneios_gpu_gles_bundle_for(radeon() ? ONEIOS_ACCEL_RADEON : ONEIOS_ACCEL_ADRENO, gGl);}
++const char *oneios_gpu_gles_bundle(void)
++{
++    return oneios_gpu_gles_bundle_for(oneios_gpu_accelerator_decided ? (unsigned)oneios_gpu_accelerator :
++                                     (unsigned)ONEIOS_ACCEL_NONE, gGl);
++}
+ // One property more on the A56's, for the plug-in and for ioreg: the host's DRM driver.
+ void oneios_gpu_accelerator_properties(IOService *accelerator)
+ {
++    if (fdProbe() && accelerator) {
++        // The staged publisher sets the two Metal keys just before this callback.
++        // Also hide the keys via copyProperty and serializeProperties, below.
++        accelerator->removeProperty("MetalPluginName");
++        accelerator->removeProperty("MetalPluginClassName");
++        accelerator->setProperty("OneiOSDrmContext", "msm");
++    }
+     if (radeon() && accelerator) accelerator->setProperty("OneiOSDrmContext", "amdgpu");
+ }
+ // The A56's accelerator serves open type 0x4149 (the virtgpu methods) and the plug-in's progress markers alone: no
+@@ -191,6 +229,8 @@
+ // iOS 16.5's stock Metal: NativeAdreno refuses it too). The first 16 refusals of a boot are logged.
+ bool oneios_gpu_open_refused(uint32_t type)
+ {
++    // Retain the normal user-client grant checks. This only filters further.
++    if (fdProbe()) return type != DROIDVM_VIRTGPU_OPEN_TYPE || !fdProcess();
+     if (!radeon() || oneios_gpu_radeon_open_allowed(type)) return false;
+     static volatile uint32_t refused;
+     if (OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&refused)) < 16) {
+@@ -215,11 +255,15 @@
+ bool oneios_gpu_discovery_hidden_here(void)
+ {
+     char name[33];
+-    return radeon() && cpuProcess(name);
++    return fdProbe() || (radeon() && cpuProcess(name));
+ }
+ bool oneios_gpu_discovery_hidden(const char *key)
+ {
+     char name[33];
++    if (fdProbe()) {
++        if (!oneios_gpu_discovery_key(key)) return false;
++        return oneios_gpu_cpu_hides(key, fdProcess() ? 1 : 0);
++    }
+     if (!radeon() || !oneios_gpu_cpu_hides(key, gGl) || !cpuProcess(name)) return false;
+     static volatile SInt32 seen[32];
+     const int pid = proc_selfpid();
+@@ -239,6 +283,16 @@
+ void oneios_gpu_context_made(uint32_t context, uint32_t capset)
+ {
+     static volatile uint32_t made;
++    if (fdProbe()) {
++        static volatile SInt32 compositorMade;
++        if (const char *client = fdProcess()) {
++            volatile SInt32 *count = oneios_gpu_is_fd_probe(client) ?
++                reinterpret_cast<volatile SInt32 *>(&made) : &compositorMade;
++            if (OSIncrementAtomic(count) < 8)
++                IOLog("oneios-fd512: %s context %u capset %u (creation only)\n", client, context, capset);
++        }
++        return;
++    }
+     if (!radeon() || OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&made)) >= 32) return;
+     char name[33] = {};
+     proc_selfname(name, sizeof name);
+@@ -1244,7 +1298,10 @@
+     (void)gpuReportInterval();
+     if (!oneios_adreno_wanted()) {
+         oneios_adreno_stage = 1;
+-        if (oneios_gpu_accelerator_why == ONEIOS_WHY_NOT_MSM)
++        if (oneios_gpu_accelerator_why == ONEIOS_WHY_FD512_REJECTED)
++            IOLog("oneios-fd512: rejected probe, state %u DRM context %u FD512 match %u\n",
++                  oneios_gpu3d_state, oneios_gpu3d_context_type, oneios_gpu3d_fd512);
++        else if (oneios_gpu_accelerator_why == ONEIOS_WHY_NOT_MSM)
+             IOLog("oneios-adreno: no Metal accelerator: the host's DRM context type is %u (%s), not MSM; the A56's accelerator "
+                   "is published with oneios-gpu-amd=1 alone (gpu state %u)\n", oneios_gpu3d_context_type,
+                   oneios_gpu3d_context_type == ONEIOS_DRM_CONTEXT_AMDGPU ? "AMDGPU" : "another", oneios_gpu3d_state);
+@@ -1265,6 +1322,9 @@
+               "(DRM context type %u); IOGLESBundleName %s; kept off Metal: %s%s\n", oneios_gpu_metal_plugin(),
+               oneios_gpu_metal_class(), DROIDVM_VIRTGPU_OPEN_TYPE, oneios_gpu3d_context_type, oneios_gpu_gles_bundle(),
+               gCpuList[0] ? gCpuList : "(none)", gGl > 0 ? " (on OpenGL ES, oneios-gpu-amd-gl=1)" : " (CPU composition)");
++    if (fdProbe())
++        IOLog("oneios-fd512: requesting %s for key2-fd-probe%s (MSM, Metal hidden)\n", oneios_gpu_gles_bundle(),
++              gFdCa20 ? " and backboardd" : " only");
+     sheng_gpu_power_probe();
+     uint32_t test = 0;
+     PE_parse_boot_argn("oneios-adreno-selftest", &test, sizeof test);

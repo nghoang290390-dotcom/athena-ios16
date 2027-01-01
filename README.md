@@ -4,12 +4,13 @@ Two research tracks target the Snapdragon 660 BlackBerry KEY2 (BBF100). This rep
 
 ## Hosted iOS 16.5 · Adreno 512
 
-[43F source patches and test instructions](experiments/43f/README.md) cover the OneiOS GLI driver, IOSurface writeback, queued drawables and xnuhost graphics discovery. Earlier hosted builds reached Home on KEY2. **43F is PC-tested only.** Live Adreno rendering, input latency and device frame rate remain unverified.
+[43G source patches and test instructions](experiments/43g/README.md) add hosted XNU discovery for Adreno 512, independent compositor write counters and a Rust reader for a single test session. The [43F Mesa and xnuhost changes](experiments/43f/README.md) are prerequisites. A retail device accepted the 43G boot image. The retry showed a dark screen. **Home on 43G, live UI acceleration and delivered frame rate remain unconfirmed.**
 
-The portable bounds test requires a C11 compiler and a POSIX shell.
+Run the portable tests with a C11 compiler, a POSIX shell, awk, Python 3 and Rust 2021.
 
 ```sh
 sh experiments/43f/tests/check-bounds.sh
+sh experiments/43g/tests/check.sh
 ```
 
 ## Native iOS 16.7.16 · 20H392

@@ -1,0 +1,118 @@
+--- a/store42.h
++++ b/store42.h
+@@ -39,7 +39,7 @@
+ 
+ enum { S42_VAULT, S42_IOS, S42_STATE, S42_COUNT };
+ static const char *const s42_path[S42_COUNT] = { S42_ROOT, "/ios", "/state" };
+-static const char *const s42_root[S42_COUNT] = { "/", "/" S42_TRIAL "/system", "/" S42_TRIAL "/state" };
++static const char *const s42_root[S42_COUNT] = { "/", "/" S42_TRIAL "/system", "/" S42_TRIAL "/gpu43g" };
+ /* Only unmount the specific mounts we made and recorded. */
+ static struct {
+     unsigned mid[S42_COUNT];
+@@ -250,7 +250,7 @@
+         memcmp(buf,S42_MARKER,sizeof S42_MARKER-1)) {bad42(__LINE__,errno);goto out;}
+     system=s42_child(trial,"system",0,&s42.system);
+     if (system<0) {bad42(__LINE__,errno);goto out;}
+-    state=s42_child(trial,"state",0,&s42.state);
++    state=s42_child(trial,"gpu43g",0,&s42.state);
+     if (state<0 || s42.system==s42.state || s42.trial==s42.system || s42.trial==s42.state) {bad42(__LINE__,errno);goto out;}
+     snprintf(procpath,sizeof procpath,"/proc/self/fd/%d",system);
+     if (s42_mount_one(S42_IOS,procpath,1)) {bad42(__LINE__,errno);goto out;}
+--- a/init40.c
++++ b/init40.c
+@@ -397,25 +397,29 @@
+ static int rescue43,probe43=-1;
+ static long long probe_ms43;
+ static int route43b(int status){return status==43;}
++#include "pair43g.h"
+ static pid_t athlete(int self){
++    const int want=!self && request_probe43f(ready42k,rescue43,probe43,lab);
++    const int use_pair=want && pair43g();
++    if(!self && logfd>=0) dprintf(logfd,"KEY2 43G want=%d paired=%d active_kc=%s\n",want,use_pair,use_pair?KC43G:"/ios/kernel.kc");
+     char *a[]={"/bin/xnuhost","--mode","bench","--display","shm","--gpu",(!self&&ready42k)?"auto":"2d",
+         "--host-device","blackberry-key2","--config","/hosted-20F66.conf",
+         "--set","engine=xnu","--set","session-mode=hosted",
+         "--set","input=1","--set","touch-exclusive=0","--set","bridges=0",
+         "--set","wifi=off","--set","bluetooth=virtual","--set","sensors=off",
+         "--set","haptics=off","--set","ram-giveback=0","--set","return-graceful-ms=0",
+-        "--runtime","/runtime","--width",rescue43?"960":"1080","--height",rescue43?"2079":"1700","--scale","2","--hz","60",
++        "--runtime",use_pair?GROOT43:"/runtime","--width",rescue43?"960":"1080","--height",rescue43?"2079":"1700","--scale","2","--hz","60",
+         "--set","frame-gap-probe=0","--set","task-trim-idle=90","--set","task-trim-pacing=1",
+         "--set","spin-host=0","--set","cpu-pin=1","--set","cpu-pin-core-ctl=0","--set","perf-log=10","--set","artwork-subtype=2340",
+         "--set",(!self&&ready42k)?"boot-args-add=oneios-cpufreq-classes=0x388 sheng-vsync-grid=1 oneios_haptic=0 oneios_bt=0 oneios-hid-log=0 oneios-fault-around=4 oneios-hid-queue-kib=256" " vgpu-selftest=1":"boot-args-add=oneios-cpufreq-classes=0x388 sheng-vsync-grid=1 oneios_haptic=0 oneios_bt=0 oneios-hid-log=0 oneios-fault-around=4 oneios-hid-queue-kib=256",
+         "--set","clusters=EEEEPPPP","--cpus","8","--ram","auto","--image",system_mounted?"/ios":"/tmp",
+         "--data",self?"/tmp/scratch":"/state/data-zoomfix","--session",self?"/tmp/check":"/tmp/session",
+-        self?"--selftest":NULL,NULL};
++        self?"--selftest":(use_pair?"--kernel":NULL),use_pair?KC43G:NULL,NULL};
+     if(self)return invoke(a,35);
+     if(lab || !system_mounted || !data_mounted || logfd<0 || !safe_power() || stopping())return -1;
+     /* Only the live 20F66 session; never the panel, selftest or rescue path. */
+-    const int fd43f=request_probe43f(ready42k,rescue43,probe43,lab);
+-    dprintf(logfd,"KEY2 43F fd_discovery_requested=%d ui_addon_requested=%d\n",fd43f,fd43f);
++    const int fd43f=use_pair;
++    dprintf(logfd,"KEY2 43G fd_discovery_requested=%d ui_addon_requested=%d\n",fd43f,fd43f);
+     return spawn43f(a,0,fd43f);
+ }
+ /* CLOCK_MONOTONIC milestones, in ms since kernel boot. */
+@@ -440,13 +444,14 @@
+     if(athlete(1))fail(49,"43B zoom host selftest");
+     rescue43=0;
+     puts("PASS 43B zoom host argument selftest");
+-    if(v42_state_test())fail(59,"43F CPU parser");
++    if(v42_state_test())fail(59,"43G CPU parser");
++    if(lab43g())fail(59,"43G isolated package");
+     gpu_test42k();
+     for(unsigned mask=0;mask<16;mask++){
+         if(request_probe43f(mask&1,mask&2,mask&4,mask&8)!=(mask==1))
+-            fail(59,"43F discovery");
+-    }
+-    puts("PASS 43F FD512 opt-in policy, lab and rescue paths untouched");
++            fail(59,"43G discovery");
++    }
++    puts("PASS 43G FD512 opt-in policy, lab and rescue paths untouched");
+     if(invoke(C("/bin/console40","--selftest"),25)||invoke(C("/bin/media40","--selftest"),12))fail(31,"fixtures");
+     if(mode==1){if(athlete(1))fail(32,"host selftest");puts("PASS exact ramdisk no media");finish(0);}
+     if(lab_modules())fail(33,"lab modules");
+--- a/session42.h
++++ b/session42.h
+@@ -95,17 +95,17 @@
+     if(dash>0||stopping()||open_session42())return 2;
+     int side=buttons42m_open(),matrix=matrix42m_open();
+     dprintf(logfd,"KEY2 42Q side_mask=%d matrix=%d\n",side,matrix);
+-    dprintf(logfd,"KEY2 43F diagnostics active\n");
++    dprintf(logfd,"KEY2 43G diagnostics active\n");
+     dprintf(logfd,"KEY2 42Q3 start power reason=%d temp_deci_c=%d pct=%d\n",q3_r,q3_t,q3_c);
+     long long next_battery42q3=ms()+60000;
+-    dprintf(logfd,"KEY2 43F read_only_canvas=%d probe_ms=%lld geometry=%s\n",
++    dprintf(logfd,"KEY2 43G read_only_canvas=%d probe_ms=%lld geometry=%s\n",
+             probe43,probe_ms43,rescue43?"960x2079":"1080x1700");
+     sound42p("before");
+     int pad=pad_node42();
+     dprintf(logfd,"touch_keypad probe=%d\n",pad);
+     gpu_prepare42k();
+     observe43c(ms());
+-    dprintf(logfd,"KEY2 43F guest_start_ms=%lld gpu_request=%s ui_profile=conditional hid_queue_requested_kib=256\n",ms(),ready42k?"auto":"2d");
++    dprintf(logfd,"KEY2 43G guest_start_ms=%lld gpu_request=%s ui_profile=conditional hid_queue_requested_kib=256\n",ms(),ready42k?"auto":"2d");
+     guest=athlete(0);
+     if(guest<=0)return 4;
+     long long start=ms(),thermal=start,awaiting=start;
+@@ -140,7 +140,7 @@
+             }
+             if(waiting43 && exists("/tmp/first-pixels43")){
+                 waiting43=0;
+-                dprintf(logfd,"KEY2 43F observed nonblack host update at_ms=%lld\n",ms());
++                dprintf(logfd,"KEY2 43G observed nonblack host update at_ms=%lld\n",ms());
+             }
+             if(ms()-start>=3000)lamp41(OFF41);
+         }
+--- a/console40.c
++++ b/console40.c
+@@ -200,7 +200,7 @@
+ static void dashboard(struct panel *p,unsigned state){
+     rect(p,0,0,DW,DH,INK);
+     label(p,-1,146,15,"ATHENA",PAPER);
+-    label(p,-1,300,6,"KEY2 43F",MINT);
++    label(p,-1,300,6,"KEY2 43G",MINT);
+     int blocked=(state&MEDIA_FAIL) && !access("/tmp/verify-power",F_OK);
+     const char *titles[]={"DISPLAY","TOUCH","HOST","MEDIA","DATA"};
+     unsigned ready[]={1,state&TOUCHED,state&HOST_OK,state&MEDIA_OK,state&DATA_OK};

@@ -1,0 +1,3 @@
+2280e36a56c1bec889449276016d47ea4596b59b8b6e7413833c2750dfad10b4  kernel/patches/oneios-hosted/gpu/OneiOSAdreno.cpp
+65e9911b817b197c5a87fa1ab1dd3dc2ec892dedbb6f29d1a367847706256608  kernel/patches/oneios-hosted/gpu/OneiOSGpu.cpp
+df3bc899f0dbbbe0a9c987b2edb2aea08999e2568d10ffc079967d3c939a32c5  kernel/patches/oneios-hosted/gpu/OneiOSGpuChoice.h

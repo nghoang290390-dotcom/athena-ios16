@@ -1,0 +1,112 @@
+--- a/src/gallium/targets/oneios-gl/view.c
++++ b/src/gallium/targets/oneios-gl/view.c
+@@ -67,57 +67,68 @@
+ {
+ 	return __atomic_load_n(&presents, __ATOMIC_RELAXED);
+ }
+ 
+ /*
+  * The frames of a process that draws without a CAEAGLLayer (backboardd's render server: CoreAnimation renders into
+  * the display's IOSurfaces and swaps them itself, so no present is ever called): a flush after draws is a frame.
+  * The first is said, and the rate at the 600th and every 3600th after (with the copies' bytes).
+  */
+ static unsigned frames;
+ static unsigned k2_commits;
+ static int k2_ui_ready;
++static uint64_t k2_initial_bytes;
+ void k2_ui_ready_after_tests(void);
+ void k2_ui_ready_after_tests(void)
+ {
++    /* Keep both counters relative to successful preflight. Initialize once,
++     * even if another GL client asks for the same process gate again. */
++    int idle = 0;
++    if (!__atomic_compare_exchange_n(&k2_ui_ready, &idle, -1, false,
++            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
++    struct ngl_surf_stats ss;
++    ngl_surf_stats(&ss);
++    k2_initial_bytes = ss.write_back_bytes;
+     __atomic_store_n(&k2_ui_ready, 1, __ATOMIC_RELEASE);
+ }
+ static double first_frame_ms;
+ 
+ static bool
+ flush_copies(void)
+ {
+ 	unsigned back = ngl_surf_write_back();
+ 	glFlush();
+ 	struct ngl_state *st = ngl_cur ? ngl_cur->st : NULL;
+ 	/* Keep the original draw for a transient transfer failure. A superseded
+ 	 * surface, however, must not count as a frame on the following idle flush. */
+ 	if (back == UINT32_MAX) return false;
+ 	if (back == UINT32_MAX - 1) {
+ 		if (st) st->writes = 0;
+ 		return false;
+ 	}
+ 	/* A parked draw has no output. Don't count it as a compositor frame. */
+ 	if (st && ngl_cur->view && !ngl_cur->view_surface && !back) st->writes = 0;
+ 	if (st == NULL || st->writes == 0) {
+ 		return true;
+ 	}
+ 	st->writes = 0;
+-	if (back && __atomic_load_n(&k2_ui_ready, __ATOMIC_ACQUIRE)) {
++	if (back && __atomic_load_n(&k2_ui_ready, __ATOMIC_ACQUIRE) == 1) {
+         unsigned writes = __atomic_add_fetch(&k2_commits, 1, __ATOMIC_RELAXED);
+         if (writes == 1 || !(writes & 255u)) {
+             struct ngl_surf_stats ss;
+             ngl_surf_stats(&ss);
+-            ngl_logc('I', "GLI", "K2F UI writes=%u total_copy_KiB=%llu", writes,
+-                (unsigned long long)(ss.write_back_bytes >> 10));
++            uint64_t ui = ss.write_back_bytes >= k2_initial_bytes ?
++                ss.write_back_bytes - k2_initial_bytes : 0;
++            ngl_logc('I', "UI", "K2F UI writes=%u total_copy_KiB=%llu", writes,
++                (unsigned long long)(ui >> 10));
+         }
+     }
+     unsigned n = __atomic_add_fetch(&frames, 1, __ATOMIC_RELAXED);
+ 	double now = ms_now();
+ 	if (n == 1) {
+ 		first_frame_ms = now;
+ 		ngl_logc('I', "GLI", "first frame drawn on %s: %u copied surfaces written back", ngl_screen_name(), back);
+ 	} else if (n == 600 || n % 3600 == 0) {
+ 		struct ngl_surf_stats s;
+ 		ngl_surf_stats(&s);
+ 		double secs = (now - first_frame_ms) / 1e3;
+ 		ngl_logc('I', "GLI", "%u frames, %.1f a second since the first; copies: %u surfaces, %u uploads (%llu MB), "
+--- a/src/gallium/targets/oneios-gl/log.c
++++ b/src/gallium/targets/oneios-gl/log.c
+@@ -86,30 +86,32 @@
+ 		c = IO_OBJECT_NULL;
+ 		if (IOServiceOpen(row_service, mach_task_self(), 0x41477000u | (ch >= 0x20 && ch < 0x7f ? ch : '?'), &c) ==
+ 		    KERN_SUCCESS && c != IO_OBJECT_NULL) {
+ 			IOServiceClose(c);
+ 		}
+ 	}
+ 	pthread_mutex_unlock(&lock);
+ }
+ 
+ static bool
+ wants_row(char sev, const char *cat)
+ {
+-	static int errors, budget[5];
+-	static const char *const cats[5] = {"GATE", "SCR", "CTX", "VIEW", "GLI"};
++	/* GLI can exhaust its allowance before the first compositor write. */
++	static const char *const cats[] = {"GATE", "SCR", "CTX", "VIEW", "GLI", "UI"};
++	enum { CAT_COUNT = sizeof(cats) / sizeof(cats[0]) };
++	static int errors, budget[CAT_COUNT];
+ 	if (sev == 'E') {
+ 		return __atomic_fetch_add(&errors, 1, __ATOMIC_RELAXED) < 12;
+ 	}
+-	for (int i = 0; i < 5; i++) {
++	for (int i = 0; i < CAT_COUNT; i++) {
+ 		if (strcmp(cat, cats[i]) == 0) {
+ 			return __atomic_fetch_add(&budget[i], 1, __ATOMIC_RELAXED) < 3;
+ 		}
+ 	}
+ 	return false;
+ }
+ #endif
+ 
+ void
+ ngl_logc(char sev, const char *cat, const char *fmt, ...)
+ {
+ 	char line[640];
