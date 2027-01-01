@@ -1,0 +1,352 @@
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/addon.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/addon.rs
+@@ -125,6 +125,14 @@
+ // The isolated KEY2 probe uses the ordinary addon unpacker and the unmodified
+ // iOS loader. Check packaging/architecture here, not driver functionality.
+ pub(crate) fn key2_fd_bundle_ok(addon: Option<&[u8]>) -> bool {
++    key2_fd_check(addon, false)
++}
++
++pub(crate) fn key2_ui_bundle_ok(addon: Option<&[u8]>) -> bool {
++    key2_fd_check(addon, true)
++}
++
++fn key2_fd_check(addon: Option<&[u8]>, ui: bool) -> bool {
+     const EXE: &str = "addons/OneiOSFreedrenoGL.bundle/OneiOSFreedrenoGL";
+     const PLIST: &str = "addons/OneiOSFreedrenoGL.bundle/Info.plist";
+     const TARGET: &str = "addons/OneiOSFreedrenoGL.bundle/oneios-target";
+@@ -182,6 +190,12 @@
+         return false;
+     }
+     let Some(e) = unpack(EXE, 64 << 20) else { return false };
++    // Compatibility hint in the executable itself. This is not authentication.
++    // Leave the platform loader and signature checks intact.
++    let marker = b"KEY2-CA20-v1 client=%s preflight ";
++    if ui && !e.windows(marker.len()).any(|w| w == marker) {
++        return false;
++    }
+     // Thin arm64, MH_DYLIB or MH_BUNDLE, with a nonempty load-command region.
+     if e.len() < 40
+         || le::try_u32(&e, 0) != Some(0xfeedfacf)
+--- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
+@@ -41,7 +41,7 @@
+ //! Every context opens the render node again (its own DRM file and GPU VM, as upstream: one guest process's work is
+ //! kept apart from another's, and the kernel's implicit sync covers what they share).
+ mod addon;
+-pub(crate) use addon::key2_fd_bundle_ok;
++pub(crate) use addon::{key2_fd_bundle_ok, key2_ui_bundle_ok};
+ mod fences;
+ pub mod selftest;
+ pub mod uapi;
+--- a/runtime/xnuhost/src/session/key2_fd.rs
++++ b/runtime/xnuhost/src/session/key2_fd.rs
+@@ -1,10 +1,28 @@
+ // SPDX-License-Identifier: MIT
+-//! KEY2, 20F66. Discovery only for the standalone GL probe.
++//! KEY2, 20F66. Separate explicit GLES modes for the probe and the standalone compositor.
+ use crate::config::{self, Config};
+ use onebridges::hw;
+ 
+ const KEY: &str = "oneios-key2-fd20";
+ const MARKER: &str = "oneios-key2-fd20=1";
++
++const UI_KEY: &str = "oneios-key2-ca20";
++const UI_MARKER: &str = "oneios-key2-ca20=1";
++
++fn issue_ui(args: &mut String, room: usize, kernel: &[u8], bundle: bool) -> Result<(), &'static str> {
++    if args.contains(UI_KEY) || args.contains(KEY) {
++        return Err("reserved GPU argument");
++    }
++    let mut tmp = args.clone();
++    issue(&mut tmp, room, kernel, bundle)?;
++    let hook = b"oneios-key2-ca20\0";
++    if !kernel.windows(hook.len()).any(|w| w == hook) {
++        return Err("kernel has no KEY2 UI GLES hook");
++    }
++    config::add_boot_args(&mut tmp, room, UI_MARKER).map_err(|_| "no room for UI marker")?;
++    *args = tmp;
++    Ok(())
++}
+ 
+ fn eligible(config: &Config, facts: &hw::HostFacts, build: Option<&str>, kgsl3d: bool) -> bool {
+     build == Some("20F66") && kgsl3d && super::bridges::key2::allowed(config, facts)
+@@ -41,11 +59,25 @@
+     addon: Option<&[u8]>,
+     room: usize,
+ ) -> Result<bool, &'static str> {
+-    if config.boot_args.contains(KEY) {
+-        return Err("oneios-key2-fd20 is reserved to the host");
++    if config.boot_args.contains(KEY) || config.boot_args.contains(UI_KEY) {
++        return Err("KEY2 GL flags are reserved to the host");
+     }
+     if std::env::var("ONEIOS_KEY2_FD_PROBE").as_deref() != Ok("1") {
++        if std::env::var("ONEIOS_KEY2_FD_UI").as_deref() == Ok("1") {
++            return Err("KEY2 UI requires FD probe path");
++        }
+         return Ok(false);
++    }
++    // Normal boots don't set either variable. The isolated Android bench
++    // still requires input=false and physical host facts. Only the explicitly
++    // requested standalone compositor has an evdev panel and no Android init.
++    if std::env::var("ONEIOS_KEY2_FD_UI").as_deref() == Ok("1") {
++        if !kgsl3d || config.ncpu != 8 || !super::key2_about::standalone42(config, build) {
++            return Err("requires standalone 42 KEY2, SHM, KGSL 3D, 8 CPUs and 20F66");
++        }
++        let bundle = crate::gpu3d_amdgpu::key2_ui_bundle_ok(addon);
++        issue_ui(&mut config.boot_args, room, kernel, bundle)?;
++        return Ok(true);
+     }
+     let facts = hw::host_read("", "").map_err(|_| "no physical KEY2 facts")?;
+     if !eligible(config, &facts, build, kgsl3d) {
+@@ -130,3 +162,68 @@
+     assert_eq!(args,before);
+     println!("PASS real 20F66 GL package accepted by host parser, current KC correctly refused for probe, normal arguments unchanged");
+ }
++
++#[cfg(test)]
++#[test]
++fn key2_ui_markers_atomically_added() {
++    const KC:&[u8]=b"oneios-key2-fd20\0oneios-key2-ca20\0";
++    let initial="oneios-gpu-metal=0 oneios-hid16=1";
++    let expected=format!("{initial} {MARKER} {UI_MARKER}");
++    let mut a=initial.to_string();
++    for mode in [b"oneios-key2-fd20\0".as_slice(),b"oneios-key2-ca20\0",b"oneios-key2-fd20\0oneios-key2-ca20X\0"] {
++        assert!(issue_ui(&mut a,4096,mode,true).is_err());
++        assert_eq!(a,initial);
++    }
++    for extra in ["oneios-gpu-metal=1","oneios-hid16=1",KEY,UI_KEY,UI_MARKER,"oneios-gpu-amd-gl=1"] {
++        let mut b=format!("{initial} {extra}");
++        assert!(issue_ui(&mut b,4096,KC,true).is_err());
++        assert_eq!(b,format!("{initial} {extra}"));
++    }
++    assert!(issue_ui(&mut a,4096,KC,false).is_err());
++    assert_eq!(a,initial);
++    assert!(issue_ui(&mut a,expected.len(),KC,true).is_err());
++    assert_eq!(a,initial);
++    issue_ui(&mut a,expected.len()+1,KC,true).unwrap();
++    assert_eq!(a,expected);
++    assert!(issue_ui(&mut a,4096,KC,true).is_err());
++    assert_eq!(a,expected);
++}
++
++#[cfg(test)]
++#[test]
++fn key2_ui_bundle_and_current_kernel() {
++    let get=|k:&str|std::fs::read(std::env::var_os(k).unwrap()).unwrap();
++    let old=get("FD512_BUNDLE");
++    let ui=get("FD512_UI_BUNDLE");
++    let kernel=get("FD512_KC");
++    use crate::gpu3d_amdgpu::key2_ui_bundle_ok as check;
++    assert!(!check(None));
++    assert!(!check(Some(&ui[..ui.len()/2])));
++    assert!(!check(Some(&old)));
++    assert!(check(Some(&ui)));
++    let mut args=String::from("oneios-gpu-metal=0 oneios-hid16=1");
++    let before=args.clone();
++    assert!(issue_ui(&mut args,4096,&kernel,true).is_err());
++    assert_eq!(args,before);
++    println!("PASS KEY2 UI add-on accepted; old and truncated bundles rejected; actual 20F66 KC incompatible, args unchanged");
++}
++
++#[cfg(test)]
++#[test]
++fn key2_ui_linked_xnu_43c() {
++    let get=|key:&str| std::fs::read(std::env::var_os(key).unwrap()).unwrap();
++    let kernel=get("LINKED_XNU_43C");
++    let addon=get("FD512_UI_BUNDLE");
++    let old=get("FD512_KC");
++    let check=crate::gpu3d_amdgpu::key2_ui_bundle_ok;
++    assert!(check(Some(&addon)));
++    let original="oneios-gpu-metal=0 oneios-hid16=1";
++    let mut args=original.to_owned();
++    assert!(issue_ui(&mut args,4096,&old,check(Some(&addon))).is_err());
++    assert_eq!(args,original);
++    assert!(issue_ui(&mut args,4096,&kernel,check(None)).is_err());
++    assert_eq!(args,original);
++    issue_ui(&mut args,4096,&kernel,check(Some(&addon))).unwrap();
++    assert_eq!(args,format!("{original} {MARKER} {UI_MARKER}"));
++    println!("PASS KEY2 43C UI compatibility with relinked A446 test Mach-O + real GL bundle, defaults unchanged. No guest launch");
++}
+--- a/runtime/xnuhost/src/session/board.rs
++++ b/runtime/xnuhost/src/session/board.rs
+@@ -1316,11 +1316,12 @@
+             logi!("location: suppressing gpsd on 24B156 (guest GNSS SPI service unavailable)");
+         }
+         // Use the final addon and final boot-argument limit. Keep CoreImage's
+-        // normal 20F66 fallback because the GL bundle is private to the probe.
++        // normal 20F66 fallback outside the two explicit KEY2 clients.
+         match super::key2_fd::apply(
+             config, build, kgsl && have_3d, &image, addon.as_ref().map(|a| a.blob.as_slice()), boot_arg_size,
+         ) {
+-            Ok(true) => logi!("key2-fd: requested probe-only GL discovery, pending MSM FD512 capset"),
++            Ok(true) => logi!("key2-fd: requested {} GL discovery, pending MSM FD512 capset",
++                if config.boot_args.split_ascii_whitespace().any(|w|w=="oneios-key2-ca20=1") {"probe and backboardd"} else {"probe only"}),
+             Ok(false) => {}
+             Err(why) => {
+                 loge!("key2-fd: {why}");
+--- a/runtime/xnuhost/src/gpu3d_kgsl_svm.rs
++++ b/runtime/xnuhost/src/gpu3d_kgsl_svm.rs
+@@ -657,6 +657,19 @@
+     fdprobe: AtomicU64,
+ }
+ 
++impl SyncTelemetry {
++    // No per-submit logging, sorting, allocation or wait on the producer.
++    fn ui_done43c(&self, dt: std::time::Duration) {
++        let us = dt.as_micros().min(u64::MAX as u128) as u64;
++        self.ui_us.fetch_add(us, Ordering::Relaxed);
++        self.ui_max_us.fetch_max(us, Ordering::Relaxed);
++        if dt.as_nanos() * 60 > 1_000_000_000 {
++            self.ui_over_60hz.fetch_add(1, Ordering::Relaxed);
++        }
++        self.ui_retired.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
+ impl SvmEvents {
+     fn record(&self, name: &str) {
+         self.total.fetch_add(1, Ordering::Relaxed);
+@@ -687,6 +700,11 @@
+ struct SyncTelemetry {
+     created: SvmEvents,
+     accepted: SvmEvents,
++    ui_retired: AtomicU64,
++    ui_failed: AtomicU64,
++    ui_us: AtomicU64,
++    ui_max_us: AtomicU64,
++    ui_over_60hz: AtomicU64,
+     gem_nonempty: AtomicU64,
+     command_errors: AtomicU64,
+     wait_ok: AtomicU64,
+@@ -1224,6 +1242,9 @@
+ }
+ 
+ struct PendingSubmit {
++    // From host enqueue after GPU_COMMAND to observed timestamp retirement.
++    // Includes queueing and host scheduling. Not GPU execution time or FPS.
++    ui: Option<std::time::Instant>,
+     drawctxt_id: u32,
+     kgsl_ts: u32,
+     write_bos: Vec<DownloadBo>,
+@@ -1837,6 +1858,7 @@
+         let ram = self.guest_ram();
+         for (ctx_id, p) in parked {
+             if let Err(e) = fences::wait_retired(self.dev.as_ref(), p.drawctxt_id, p.kgsl_ts) {
++                if p.ui.is_some() { self.telemetry.ui_failed.fetch_add(1, Ordering::Relaxed); }
+                 self.telemetry.wait_failed.fetch_add(1, Ordering::Relaxed);
+                 // Never free what the GPU may still read: keep this submit's buffers (and the context's retired
+                 // ones) mapped for the session, and skip the download of a result that is not there.
+@@ -1853,6 +1875,7 @@
+                 );
+                 continue;
+             }
++            if let Some(t0) = p.ui { self.telemetry.ui_done43c(t0.elapsed()); }
+             self.telemetry.wait_ok.fetch_add(1, Ordering::Relaxed);
+             let stats = self.sync_pool.download(p.write_bos, ram);
+             if stats.copied_bytes > 0 {
+@@ -2834,7 +2857,9 @@
+         st.submits_period += 1;
+         self.telemetry.accepted.record(st.ctx.get(&ctx_id).map_or("", |c| c.name.as_str()));
+         if let Some(c) = st.ctx.get_mut(&ctx_id) {
+-            c.pending_ring.insert(ring_idx, PendingSubmit { drawctxt_id: queue_id, kgsl_ts, write_bos, keep_alive });
++            c.pending_ring.insert(ring_idx, PendingSubmit {
++                ui: matches!(c.name.as_str(), "xnu:backboardd" | "backboardd").then(std::time::Instant::now),
++                drawctxt_id: queue_id, kgsl_ts, write_bos, keep_alive });
+         }
+         Ok(None)
+     }
+@@ -2930,8 +2955,13 @@
+         let dl_kib = self.telemetry.download_bytes.swap(0, Ordering::Relaxed) >> 10;
+         st.retired_said = retired;
+         st.since = now;
++        let ui = &self.telemetry;
++        let totals = (ui.accepted.backboardd.load(Ordering::Relaxed), ui.ui_retired.load(Ordering::Relaxed), ui.ui_failed.load(Ordering::Relaxed));
+         let safety = format!(
+-            "kgsl {} MiB held; unbacked BOs {}, submits refused {}, not retired {} ({} MiB kept mapped), buffers refused for host memory {}, write-backs skipped for dropped BOs {} ({} KiB)",
++            "ui_submit={} ui_retired={} ui_failed={} ui_observed_total_us={} ui_observed_max_us={} ui_over_period={} kgsl {} MiB held; unbacked BOs {}, submits refused {}, not retired {} ({} MiB kept mapped), buffers refused for host memory {}, write-backs skipped for dropped BOs {} ({} KiB)",
++            totals.0, totals.1, totals.2,
++            ui.ui_us.load(Ordering::Relaxed), ui.ui_max_us.load(Ordering::Relaxed),
++            ui.ui_over_60hz.load(Ordering::Relaxed),
+             self.live_bytes.load(Ordering::Relaxed) >> 20,
+             st.unbacked_total,
+             st.refused_total,
+@@ -3168,10 +3198,14 @@
+                 let sync_pool = self.sync_pool.clone();
+                 let telemetry = self.telemetry.clone();
+                 let ram = self.guest_ram();
+-                let PendingSubmit { drawctxt_id, kgsl_ts, write_bos, keep_alive } = pending;
++                let PendingSubmit { ui, drawctxt_id, kgsl_ts, write_bos, keep_alive } = pending;
+ 
+                 let log = self.log;
+                 let on_done = Box::new(move |retired: bool| {
++                    if let Some(t0) = ui {
++                        if retired { telemetry.ui_done43c(t0.elapsed()); }
++                        else { telemetry.ui_failed.fetch_add(1, Ordering::Relaxed); }
++                    }
+                     let counter = if retired { &telemetry.wait_ok } else { &telemetry.wait_failed };
+                     counter.fetch_add(1, Ordering::Relaxed);
+                     if !retired {
+@@ -3522,6 +3556,11 @@
+     fn shutdown(&self) {
+         let t = &self.telemetry;
+         let count = |v: &AtomicU64| v.load(Ordering::Relaxed);
++        if count(&t.accepted.backboardd) > 0 {
++            (self.log)(1, &format!("gpu: kgsl-svm: KEY2 UI final ui_submit={} ui_retired={} ui_failed={} ui_observed_total_us={} ui_observed_max_us={} ui_over_period={}",
++                count(&t.accepted.backboardd), count(&t.ui_retired), count(&t.ui_failed),
++                count(&t.ui_us), count(&t.ui_max_us), count(&t.ui_over_60hz)));
++        }
+         (self.log)(
+             1,
+             &format!(
+@@ -5024,6 +5063,50 @@
+     }
+ 
+     #[test]
++    fn key2_ui_period_rounding_43c() {
++        let t = SyncTelemetry::default();
++        for ns in [16_666_666, 16_666_667, 33_000_010] {
++            t.ui_done43c(std::time::Duration::from_nanos(ns));
++        }
++        assert_eq!(t.ui_retired.load(Ordering::Relaxed), 3);
++        assert_eq!(t.ui_over_60hz.load(Ordering::Relaxed), 2);
++        assert_eq!(t.ui_us.load(Ordering::Relaxed), 66_332);
++        assert_eq!(t.ui_max_us.load(Ordering::Relaxed), 33_000);
++    }
++
++    #[test]
++    fn key2_ui_completion_paths_43c() {
++        for name in ["xnu:backboardd", "backboardd", "xnu:selftest", "xnu:key2-fd-probe", "xnu:backboardd-helper"] {
++            let ui = u64::from(matches!(name, "xnu:backboardd" | "backboardd"));
++            for parked in [false, true] {
++                for failed in [false, true] {
++                    let dev = MockKgsl::new();
++                    let mut h = Harness::new(dev.clone());
++                    let (_, _, q) = named_ctx_with_cmd_bo(&mut h, name.as_bytes());
++                    if failed { dev.wait_err.store(libc::EDEADLK, Ordering::SeqCst); }
++                    h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
++                    let t = h.gpu.telemetry.clone();
++                    let read = |x: &AtomicU64| x.load(Ordering::Relaxed);
++                    assert_eq!(read(&t.accepted.backboardd), ui);
++                    assert_eq!(read(&t.ui_retired) + read(&t.ui_failed), 0);
++                    if !parked {
++                        h.gpu.submit_fence(1, 1, 70).unwrap();
++                        h.gpu.waiter.flush_all();
++                    }
++                    h.gpu.ctx_destroy(1);
++                    h.gpu.shutdown();
++                    assert_eq!(read(&t.ui_retired), if failed { 0 } else { ui });
++                    assert_eq!(read(&t.ui_failed), if failed { ui } else { 0 });
++                    if ui == 0 || failed {
++                        assert_eq!(read(&t.ui_us)+read(&t.ui_max_us)+read(&t.ui_over_60hz), 0);
++                    }
++                }
++            }
++        }
++        println!("PASS KEY2 43C 20 mock KGSL outcomes, parked and asynchronous; failed waits never count as UI success");
++    }
++
++    #[test]
+     fn key2_fdprobe_ctx_fences_and_accepted_submissions_are_distinct() {
+         static SUMMARY: Mutex<Option<String>> = Mutex::new(None);
+         fn capture(_: u8, line: &str) {

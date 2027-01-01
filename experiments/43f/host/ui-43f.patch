@@ -1,0 +1,117 @@
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/addon.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/addon.rs
+@@ -197,6 +197,9 @@
+     // Compatibility hint in the executable itself. This is not authentication.
+     // Leave the platform loader and signature checks intact.
+     let marker = b"KEY2-CA20-v1 client=%s preflight ";
++    // A single inflate of the add-on is sufficient for both checks.
++    let live = b"K2F UI writes=%u total_copy_KiB=%llu";
++    if standalone && ui && !e.windows(live.len()).any(|w| w == live) {return false;}
+     if ui && !e.windows(marker.len()).any(|w| w == marker) {
+         return false;
+     }
+@@ -255,3 +258,7 @@
+     }
+     ios && commands.is_empty() && (!standalone || has_sig)
+ }
++
++pub(crate) fn key2_ui_43f_ok(addon: Option<&[u8]>) -> bool {
++    key2_fd_check(addon, true, true)
++}
+--- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
+@@ -41,7 +41,7 @@
+ //! Every context opens the render node again (its own DRM file and GPU VM, as upstream: one guest process's work is
+ //! kept apart from another's, and the kernel's implicit sync covers what they share).
+ mod addon;
+-pub(crate) use addon::{key2_fd_bundle_ok, key2_standalone_bundle_ok, key2_ui_bundle_ok};
++pub(crate) use addon::{key2_fd_bundle_ok, key2_standalone_bundle_ok, key2_ui_43f_ok, key2_ui_bundle_ok};
+ mod fences;
+ pub mod selftest;
+ pub mod uapi;
+--- a/runtime/xnuhost/src/session/key2_fd.rs
++++ b/runtime/xnuhost/src/session/key2_fd.rs
+@@ -61,6 +61,21 @@
+ ) -> Result<bool, &'static str> {
+     if config.boot_args.contains(KEY) || config.boot_args.contains(UI_KEY) {
+         return Err("KEY2 GL flags are reserved to the host");
++    }
++    if std::env::var("ONEIOS_KEY2_FD_STANDALONE").as_deref() == Ok("compositor") {
++        if std::env::var("ONEIOS_KEY2_FD_UI").as_deref()==Ok("1") ||
++           std::env::var("ONEIOS_KEY2_FD_PROBE").as_deref()==Ok("1") {
++            return Err("conflicting standalone GL requests");
++        }
++        let standalone=super::key2_about::standalone42(config,build);
++        let verdict=compositor43f(&mut config.boot_args,room,kernel,standalone,config.ncpu as usize,kgsl3d,addon);
++        return match verdict {
++            Ok(()) => Ok(true),
++            Err(reason) => {
++                xh_core::logi!("KEY2 43F compositor: {reason}; retaining default graphics");
++                Ok(false)
++            }
++        };
+     }
+     if std::env::var("ONEIOS_KEY2_FD_STANDALONE").as_deref() == Ok("1") {
+         if std::env::var("ONEIOS_KEY2_FD_UI").as_deref() == Ok("1")
+@@ -325,3 +340,61 @@
+         }
+     }
+ }
++
++// One 20F66 screen server, on a standalone KEY2. The two driver properties
++// are requested atomically. Keep all checks in issue_ui(), including fd20.
++// No changes to kernel loading, signing, entitlement or package verification.
++fn compositor43f(args: &mut String, room: usize, kernel: &[u8], standalone: bool,
++                 cores: usize, kgsl: bool, addon: Option<&[u8]>) -> Result<(), &'static str> {
++    if !standalone || cores != 8 { return Err("incompatible KEY2 or CPU profile"); }
++    if !kgsl {return Err("no KGSL 3D renderer");}
++    if addon.is_none() {return Err("missing gpuaddon");}
++    if !crate::gpu3d_amdgpu::key2_ui_43f_ok(addon) {
++        return Err("missing GLI implementation or signature section");
++    }
++    issue_ui(args,room,kernel,true)
++}
++
++#[cfg(test)]
++mod key2_screen_43f {
++    use super::*;
++    const START: &str = "oneios-hid16=1 oneios-gpu-metal=0";
++    const BOTH: &[u8] = b"oneios-key2-fd20\0oneios-key2-ca20\0";
++    #[test]
++    fn package_and_hardware_checks_keep_original_args() {
++        let blob=std::fs::read(std::env::var_os("FD512_UI_BUNDLE").unwrap()).unwrap();
++        assert!(crate::gpu3d_amdgpu::key2_ui_bundle_ok(Some(&blob)));
++        assert!(!crate::gpu3d_amdgpu::key2_ui_43f_ok(Some(&blob)));
++        for &(standalone,cores,gpu,addon,why) in &[
++            (false,8,true,None,"incompatible KEY2 or CPU profile"),
++            (true,4,true,None,"incompatible KEY2 or CPU profile"),
++            (true,8,false,None,"no KGSL 3D renderer"),
++            (true,8,true,None,"missing gpuaddon"),
++            (true,8,true,Some(&blob[..]),"missing GLI implementation or signature section"),
++            (true,8,true,Some(&blob[..32]),"missing GLI implementation or signature section"),
++        ] {
++            let mut args=START.to_string();
++            assert_eq!(compositor43f(&mut args,4096,BOTH,standalone,cores,gpu,addon),Err(why));
++            assert_eq!(args,START);
++        }
++        println!("PASS 43F compositor: unavailable GPU, incompatible CPU/host, missing, truncated and unsigned bundles keep original args");
++    }
++    #[test]
++    fn guest_compatibility_and_size_are_atomic() {
++        let reference=std::fs::read(std::env::var_os("FD512_KC").unwrap()).unwrap();
++        let linked=std::fs::read(std::env::var_os("LINKED_XNU_43C").unwrap()).unwrap();
++        // This isolates the kernel/CLI contract. No files are modified or installed.
++        let final_args=format!("{START} {MARKER} {UI_MARKER}");
++        for (kernel,room) in [(&reference[..],4096),(&BOTH[..18],4096),(&linked[..],final_args.len())] {
++            let mut args=START.to_string();
++            assert!(issue_ui(&mut args,room,kernel,true).is_err());
++            assert_eq!(args,START);
++        }
++        let mut args=START.to_owned();
++        issue_ui(&mut args,final_args.len()+1,&linked,true).unwrap();
++        assert_eq!(args,final_args);
++        assert!(issue_ui(&mut args,4096,&linked,true).is_err());
++        assert_eq!(args,final_args);
++        println!("PASS 43F paired flags: incomplete KC and short room unchanged; A446 relink fits and sets both flags once");
++    }
++}

@@ -1,8 +1,22 @@
 # BlackBerry KEY2 · Athena
 
-Research towards native iOS 16.7.16 (20H392) on the Snapdragon 660 BlackBerry KEY2. This repository currently contains a **host-tested Rust board library and a QEMU trace checker**. It has no bootable image. No native XNU, Apple launchd execution, Home Screen or accelerated rendering has been verified on the KEY2 here.
+Two research tracks target the Snapdragon 660 BlackBerry KEY2 (BBF100). This repository contains source and tests only. It does not distribute a boot image, firmware or a device installation kit.
 
-## Current result · 2026-12-28
+## Hosted iOS 16.5 · Adreno 512
+
+[43F source patches and test instructions](experiments/43f/README.md) cover the OneiOS GLI driver, IOSurface writeback, queued drawables and xnuhost graphics discovery. Earlier hosted builds reached Home on KEY2. **43F is PC-tested only.** Live Adreno rendering, input latency and device frame rate remain unverified.
+
+The portable bounds test requires a C11 compiler and a POSIX shell.
+
+```sh
+sh experiments/43f/tests/check-bounds.sh
+```
+
+## Native iOS 16.7.16 · 20H392
+
+The native track contains a host-tested Rust board library and QEMU trace checker. It has not established native XNU handoff through Apple launchd to Home on a physical KEY2.
+
+### Archived QEMU result · 2026-12-28
 
 | Archived QEMU experiment | Last useful observation | Sectors read from the root backing image |
 | --- | --- | ---: |

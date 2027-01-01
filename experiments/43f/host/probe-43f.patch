@@ -1,0 +1,181 @@
+--- a/runtime/xnuhost/src/gpu3d_amdgpu/addon.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu/addon.rs
+@@ -125,14 +125,18 @@
+ // The isolated KEY2 probe uses the ordinary addon unpacker and the unmodified
+ // iOS loader. Check packaging/architecture here, not driver functionality.
+ pub(crate) fn key2_fd_bundle_ok(addon: Option<&[u8]>) -> bool {
+-    key2_fd_check(addon, false)
++    key2_fd_check(addon, false, false)
+ }
+ 
+ pub(crate) fn key2_ui_bundle_ok(addon: Option<&[u8]>) -> bool {
+-    key2_fd_check(addon, true)
+-}
+-
+-fn key2_fd_check(addon: Option<&[u8]>, ui: bool) -> bool {
++    key2_fd_check(addon, true, false)
++}
++
++pub(crate) fn key2_standalone_bundle_ok(addon: Option<&[u8]>) -> bool {
++    key2_fd_check(addon, false, true)
++}
++
++fn key2_fd_check(addon: Option<&[u8]>, ui: bool, standalone: bool) -> bool {
+     const EXE: &str = "addons/OneiOSFreedrenoGL.bundle/OneiOSFreedrenoGL";
+     const PLIST: &str = "addons/OneiOSFreedrenoGL.bundle/Info.plist";
+     const TARGET: &str = "addons/OneiOSFreedrenoGL.bundle/oneios-target";
+@@ -212,12 +216,24 @@
+     }
+     let mut commands = &e[32..32 + bytes];
+     let mut ios = false;
++    let mut has_sig = false;
+     for _ in 0..count {
+         let Some(size) = le::try_u32(commands, 4).map(|n| n as usize) else { return false };
+         if size < 8 || size % 8 != 0 || size > commands.len() {
+             return false;
+         }
+         let cmd = &commands[..size];
++        // Reject absent, duplicate or truncated signature regions for 43F.
++        // The signature itself must still be checked by the normal platform loader.
++        if standalone && le::u32(cmd, 0) == 0x1d {
++            if has_sig || cmd.len() != 16 { return false; }
++            let offset = le::u32(cmd, 8) as usize;
++            let size = le::u32(cmd, 12) as usize;
++            if offset < 32 + bytes || size < 12 || offset > e.len() || size > e.len() - offset {
++                return false;
++            }
++            has_sig = true;
++        }
+         let min = match le::u32(cmd, 0) {
+             0x32 => {
+                 if size < 24 || le::u32(cmd, 8) != 2 {
+@@ -237,5 +253,5 @@
+         }
+         commands = &commands[size..];
+     }
+-    ios && commands.is_empty()
+-}
++    ios && commands.is_empty() && (!standalone || has_sig)
++}
+--- a/runtime/xnuhost/src/gpu3d_amdgpu.rs
++++ b/runtime/xnuhost/src/gpu3d_amdgpu.rs
+@@ -41,7 +41,7 @@
+ //! Every context opens the render node again (its own DRM file and GPU VM, as upstream: one guest process's work is
+ //! kept apart from another's, and the kernel's implicit sync covers what they share).
+ mod addon;
+-pub(crate) use addon::{key2_fd_bundle_ok, key2_ui_bundle_ok};
++pub(crate) use addon::{key2_fd_bundle_ok, key2_standalone_bundle_ok, key2_ui_bundle_ok};
+ mod fences;
+ pub mod selftest;
+ pub mod uapi;
+--- a/runtime/xnuhost/src/session/key2_fd.rs
++++ b/runtime/xnuhost/src/session/key2_fd.rs
+@@ -61,6 +61,21 @@
+ ) -> Result<bool, &'static str> {
+     if config.boot_args.contains(KEY) || config.boot_args.contains(UI_KEY) {
+         return Err("KEY2 GL flags are reserved to the host");
++    }
++    if std::env::var("ONEIOS_KEY2_FD_STANDALONE").as_deref() == Ok("1") {
++        if std::env::var("ONEIOS_KEY2_FD_UI").as_deref() == Ok("1")
++            || std::env::var("ONEIOS_KEY2_FD_PROBE").as_deref() == Ok("1") {
++            return Err("standalone probe cannot be combined with other KEY2 modes");
++        }
++        let standalone = super::key2_about::standalone42(config, build);
++        let bundle = standalone && kgsl3d && crate::gpu3d_amdgpu::key2_standalone_bundle_ok(addon);
++        return match standalone_probe43f(&mut config.boot_args, room, kernel, standalone, kgsl3d, bundle) {
++            Ok(()) => Ok(true),
++            Err(reason) => {
++                xh_core::logi!("key2-fd standalone: {reason}; retaining default graphics");
++                Ok(false)
++            }
++        };
+     }
+     if std::env::var("ONEIOS_KEY2_FD_PROBE").as_deref() != Ok("1") {
+         if std::env::var("ONEIOS_KEY2_FD_UI").as_deref() == Ok("1") {
+@@ -227,3 +242,86 @@
+     assert_eq!(args,format!("{original} {MARKER} {UI_MARKER}"));
+     println!("PASS KEY2 43C UI compatibility with relinked A446 test Mach-O + real GL bundle, defaults unchanged. No guest launch");
+ }
++
++// Separate standalone discovery for key2-fd-probe only. The guest still checks
++// the exact FD512 capset, process name, provider and normal platform permissions.
++// Driver discovery alone cannot trigger the guest probe, grant rights, or render.
++fn standalone_probe43f(
++    args: &mut String, room: usize, kernel: &[u8],
++    standalone: bool, kgsl3d: bool, package: bool,
++) -> Result<(), &'static str> {
++    if !standalone {
++        return Err("requires the 20F66 standalone KEY2");
++    }
++    if !kgsl3d {
++        return Err("no KGSL 3D renderer");
++    }
++    if !package {
++        return Err("missing, incompatible or unsigned OneiOSFreedrenoGL bundle");
++    }
++    if args.contains(KEY) || args.contains(UI_KEY) {
++        return Err("reserved GPU argument");
++    }
++    let mut next = args.clone();
++    issue(&mut next, room, kernel, package)?;
++    *args = next;
++    Ok(())
++}
++
++#[cfg(test)]
++mod key2_43f {
++    use super::*;
++    const START: &str = "oneios-hid16=1 oneios-gpu-metal=0";
++    const FD: &[u8] = b"oneios-key2-fd20\0";
++    #[test]
++    fn standalone_matrix() {
++        for mask in 0..32 {
++            let mut args = START.to_string();
++            let room = if mask & 1 != 0 { 4096 } else { START.len() + 1 };
++            let kc = if mask & 2 != 0 { FD } else { b"oneios-key2-ca20\0" };
++            let result = standalone_probe43f(
++                &mut args, room, kc, mask & 4 != 0, mask & 8 != 0, mask & 16 != 0,
++            );
++            if mask == 31 {
++                assert_eq!(result, Ok(()));
++                assert_eq!(args, format!("{START} {MARKER}"));
++                assert!(!args.contains(UI_KEY));
++            } else {
++                assert!(result.is_err());
++                assert_eq!(args, START);
++            }
++        }
++    }
++    #[test]
++    fn conflicting_flags_left_untouched() {
++        for word in [MARKER, UI_MARKER, "oneios-gpu-metal=1", "oneios-hid16=0", "oneios-gpu-amd=1"] {
++            let before = format!("{START} {word}");
++            let mut args = before.clone();
++            assert!(standalone_probe43f(&mut args, 4096, FD, true, true, true).is_err());
++            assert_eq!(args, before);
++        }
++    }
++    #[test]
++    fn installed_kernel_incompatible() {
++        let Some(path) = std::env::var_os("FD512_KC") else { return };
++        let kc = std::fs::read(path).unwrap();
++        let mut args = START.to_string();
++        let why = standalone_probe43f(&mut args, 4096, &kc, true, true, true).unwrap_err();
++        assert_eq!(why, "kernel has no KEY2 GL discovery hook");
++        assert_eq!(args, START);
++        println!("43F actual 20F66 kernel: {why}; fallback preserved");
++    }
++    #[test]
++    fn experimental_bundles_remain_offline() {
++        let eligible = crate::gpu3d_amdgpu::key2_standalone_bundle_ok;
++        assert!(!eligible(None));
++        for var in ["FD512_BUNDLE", "FD512_UI_BUNDLE"] {
++            let Some(path) = std::env::var_os(var) else { continue };
++            let blob = std::fs::read(path).unwrap();
++            assert!(crate::gpu3d_amdgpu::key2_fd_bundle_ok(Some(&blob)));
++            assert!(!eligible(Some(&blob)));
++            assert!(!eligible(Some(&blob[..blob.len()-1])));
++            println!("43F unsigned {var} rejected, previous offline parser unchanged");
++        }
++    }
++}

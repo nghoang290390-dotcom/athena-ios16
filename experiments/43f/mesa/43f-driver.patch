@@ -1,0 +1,692 @@
+--- a/src/gallium/targets/oneios-gl/surface.c
++++ b/src/gallium/targets/oneios-gl/surface.c
+@@ -42,6 +42,7 @@
+ #include "util/format/u_format.h"
+ #include "drm-uapi/drm_fourcc.h"
+ 
++#include "state_tracker/st_context.h"
+ #include "oneios_gl.h"
+ 
+ struct ngl_image {
+@@ -171,6 +172,9 @@
+ /* ---- the copied surfaces ---- */
+ 
+ struct ngl_surf {
++    struct pipe_box damage; /* Gallium coordinates, valid only while written */
++    uintptr_t writer;       /* never dereferenced, only compared while bound */
++    bool refresh;           /* external producer superseded our cached copy */
+ 	struct ngl_surf *next;
+ 	IOSurfaceRef surface;           /* retained */
+ 	uint32_t id, w, h;
+@@ -215,16 +219,32 @@
+ static void
+ surf_evict(void)
+ {
+-	for (struct ngl_surf **p = &surfs; *p != NULL;) {
+-		struct ngl_surf *e = *p;
+-		if (e->refs == 0 && !e->written && (rounds - e->used > SURF_KEEP_ROUNDS || nsurfs > SURF_MAX)) {
+-			*p = e->next;
+-			nsurfs--;
+-			surf_free(e);
+-			continue;
+-		}
+-		p = &e->next;
+-	}
++    struct ngl_surf **oldest = NULL;
++    for (struct ngl_surf **p = &surfs; *p;) {
++        struct ngl_surf *e = *p;
++        if (!e->refs && !e->written) {
++            unsigned age = rounds - e->used;
++            if (age > SURF_KEEP_ROUNDS) {
++                *p = e->next;
++                nsurfs--;
++                surf_free(e);
++                continue;
++            }
++            /* Resolve ties in favour of the earlier insertion. */
++            if (!oldest || age >= rounds - (*oldest)->used)
++                oldest = p;
++        }
++        p = &e->next;
++    }
++    /* Each insertion adds at most one. If all entries are still in use,
++     * leave the excess for subsequent retirements rather than evicting a
++     * live texture or a write that has yet to reach the consumer. */
++    if (nsurfs > SURF_MAX && oldest) {
++        struct ngl_surf *e = *oldest;
++        *oldest = e->next;
++        nsurfs--;
++        surf_free(e);
++    }
+ }
+ 
+ /* surf_lock held; the surface's pixels into the resource (the current context's pipe) */
+@@ -239,25 +259,33 @@
+ 	size_t row = IOSurfaceGetBytesPerRow(e->surface);
+ 	const size_t bytes = (size_t)e->w * e->texel;
+ 	const uint32_t seed = IOSurfaceGetSeed(e->surface);
+-	uint8_t *turned = NULL;
+-	if (base && e->invert) {
+-		/* Only visible texels are read. Allocation failure must not change orientation. */
+-		turned = malloc(bytes * e->h);
+-		if (turned) {
+-			for (uint32_t y = 0; y < e->h; ++y)
+-				memcpy(turned + y * bytes, base + (e->h - 1 - y) * row, bytes);
+-		}
+-		base = turned;
+-		row = bytes;
+-	}
+-	const bool copied = base != NULL;
+-	if (copied) {
++	bool copied = false;
++	if (base && bytes && row >= bytes && row <= UINT32_MAX) {
+ 		struct pipe_box box;
+ 		u_box_2d(0, 0, e->w, e->h, &box);
+-		pipe->texture_subdata(pipe, e->res, 0, 0, &box, base, (unsigned)row, 0);
++		if (e->invert) {
++			/* Same access as u_default_texture_subdata. Flip directly into
++			 * Gallium's transfer. The driver can still stage tiled memory.
++			 * Keep the IOSurface seed invalid until the copy succeeds. */
++			struct pipe_transfer *transfer = NULL;
++			uint8_t *dst = pipe->texture_map(pipe, e->res, 0,
++			    PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &transfer);
++			if (dst) {
++				if (transfer->stride >= bytes) {
++					for (uint32_t y = 0; y < e->h; ++y) {
++						memcpy(dst + (size_t)y * transfer->stride,
++						    base + (size_t)(e->h - 1 - y) * row, bytes);
++					}
++					copied = true;
++				}
++				pipe->texture_unmap(pipe, transfer);
++			}
++		} else {
++			pipe->texture_subdata(pipe, e->res, 0, 0, &box, base, (unsigned)row, 0);
++			copied = true;
++		}
+ 	}
+ 	const int error = IOSurfaceUnlock(e->surface, kIOSurfaceLockReadOnly, NULL);
+-	free(turned);
+ 	if (!copied || error) {
+ 		e->seeded = false;
+ 		return false;
+@@ -266,10 +294,93 @@
+ 	stats.upload_bytes += (uint64_t)bytes * e->h;
+ 	e->seed = seed;
+ 	e->seeded = true;
++	e->refresh = false;
+ 	return true;
+ }
+ 
+ /* surf_lock held; the resource's pixels back into the surface (the work was flushed by the caller) */
++/* SPDX-License-Identifier: MIT
++ * Copy back a conservative union of GL scissor rectangles. Mesa owns the
++ * current GLES state. Inspect it only on synchronous contexts, without more
++ * glGet* calls, and never infer drawing bounds from the viewport alone.
++ */
++static bool
++k2_partial(const struct ngl_surf *e)
++{
++    return e->damage.width != (int)e->w || e->damage.height != (int)e->h;
++}
++
++static void
++k2_bounds(const struct ngl_surf *e, struct ngl_state *st, struct pipe_box *box)
++{
++    u_box_2d(0, 0, e->w, e->h, box);
++    if (!ngl_cur || ngl_cur->st != st || e->texel != 4 || (!e->seeded && !e->refresh))
++        return;
++    const struct st_context *tracker = st_api_get_current();
++    if (!tracker || tracker->frontend_context != ngl_cur->ctx || !tracker->ctx)
++        return;
++    const struct gl_context *ctx = tracker->ctx;
++    if (ctx->GLThread.enabled || !ctx->DrawBuffer || !ctx->DrawBuffer->Name ||
++        ctx->DrawBuffer->FlipY || ctx->DrawBuffer->Width != e->w ||
++        ctx->DrawBuffer->Height != e->h || !(ctx->Scissor.EnableFlags & 1))
++        return;
++
++    /* Nonindexed glScissor sets all viewports alike. If indexed state is
++     * heterogeneous we cannot tell which viewport a shader will select. */
++    const struct gl_scissor_rect *r = ctx->Scissor.ScissorArray;
++    for (unsigned i = 1; i < ctx->Const.MaxViewports; i++) {
++        if (i >= 32 || !(ctx->Scissor.EnableFlags & (1u << i)) ||
++            r[i].X != r->X || r[i].Y != r->Y ||
++            r[i].Width != r->Width || r[i].Height != r->Height) return;
++    }
++    if (r->Width < 0 || r->Height < 0) return;
++    const int64_t right = (int64_t)r->X + r->Width, top = (int64_t)r->Y + r->Height;
++    if (right > INT32_MAX || top > INT32_MAX) return;
++    const int x0 = r->X > 0 ? r->X : 0, y0 = r->Y > 0 ? r->Y : 0;
++    const int x1 = right < e->w ? (int)right : (int)e->w;
++    const int y1 = top < e->h ? (int)top : (int)e->h;
++    if (x1 <= x0 || y1 <= y0) {
++        box->width = box->height = 0;
++        return;
++    }
++    u_box_2d(x0, y0, x1 - x0, y1 - y0, box);
++}
++
++/* surf_lock held. Only the first bounded write checks/reloads the previous
++ * contents; subsequent bounds must accumulate until the matching flush. */
++static void
++k2_track_write(struct ngl_surf *e, struct ngl_state *st)
++{
++    const uintptr_t writer = (uintptr_t)ngl_cur;
++    if (e->written && e->writer != writer) {
++        e->writer = 0; /* multi-context use: retain the old full-copy behavior */
++        u_box_2d(0, 0, e->w, e->h, &e->damage);
++        return;
++    }
++    if (e->written && !k2_partial(e)) return;
++    struct pipe_box b;
++    k2_bounds(e, st, &b);
++    if (!b.width || !b.height) return;
++
++    if (!e->written) {
++        e->damage = b;
++        e->writer = writer;
++        if (e->refresh || (k2_partial(e) && e->seed != IOSurfaceGetSeed(e->surface))) {
++            /* A reused FBO can outlive its IOSurface generation. Reload so
++             * blend destinations and gaps in the union use the new pixels. */
++            if (!surf_upload(e)) e->refresh = true;
++        }
++        e->written = true;
++        nwritten++;
++        return;
++    }
++    struct pipe_box *d = &e->damage;
++    const int x0 = MIN2(d->x, b.x), y0 = MIN2(d->y, b.y);
++    const int x1 = MAX2(d->x + d->width, b.x + b.width);
++    const int y1 = MAX2(d->y + d->height, b.y + b.height);
++    u_box_2d(x0, y0, x1 - x0, y1 - y0, d);
++}
++
+ static bool
+ surf_write_back(struct ngl_surf *e)
+ {
+@@ -277,49 +388,55 @@
+ 	if (pipe == NULL) {
+ 		return false;
+ 	}
+-	struct pipe_box box;
+-	struct pipe_transfer *t = NULL;
+-	u_box_2d(0, 0, e->w, e->h, &box);
+-	const uint8_t *src = pipe->texture_map(pipe, e->res, 0, PIPE_MAP_READ, &box, &t);
+-	if (src == NULL) {
+-		return false;
+-	}
+-	const size_t bytes = (size_t)e->w * e->texel;
+-	bool ok = false;
+-	uint32_t seed = 0;
+-	if (t->stride >= bytes && IOSurfaceLock(e->surface, 0, &seed) == 0) {
+-		uint8_t *dst = IOSurfaceGetBaseAddress(e->surface);
+-		const size_t row = IOSurfaceGetBytesPerRow(e->surface);
+-		if (dst && row >= bytes && (!e->retry || seed == e->seed)) {
+-			if (!e->invert && row == bytes && t->stride == bytes) {
+-				memcpy(dst, src, bytes * e->h);
+-			} else {
+-				for (uint32_t y = 0; y < e->h; ++y) {
+-					const uint32_t line = e->invert ? e->h - 1 - y : y;
+-					memcpy(dst + line * row, src + (size_t)y * t->stride, bytes);
+-				}
+-			}
+-			ok = true;
+-		}
+-		if (IOSurfaceUnlock(e->surface, 0, &seed) != 0) ok = false;
+-	}
+-	pipe->texture_unmap(pipe, t);
+-	if (ok) {
+-		stats.write_backs++;
+-		stats.write_back_bytes += (uint64_t)bytes * e->h;
+-		e->seed = seed;
+-		e->seeded = true;
+-	}
++    const struct pipe_box *box = &e->damage;
++    struct pipe_transfer *t = NULL;
++    const uint8_t *src = pipe->texture_map(pipe, e->res, 0, PIPE_MAP_READ, box, &t);
++    if (!src) return false;
++    /* Gallium returns the address of the requested box origin, with its own
++     * stride. Only the IOSurface destination needs the x/y displacement. */
++    const size_t bytes = (size_t)box->width * e->texel;
++    bool ok = false;
++    uint32_t seed = 0;
++    if (t->stride >= bytes && IOSurfaceLock(e->surface, 0, &seed) == 0) {
++        uint8_t *dst = IOSurfaceGetBaseAddress(e->surface);
++        const size_t row = IOSurfaceGetBytesPerRow(e->surface);
++        if ((e->retry || k2_partial(e)) && seed != e->seed) {
++            e->refresh = true;
++        } else if (dst && row >= (size_t)e->w * e->texel) {
++            dst += (size_t)box->x * e->texel;
++            if (!e->invert && row == bytes && t->stride == bytes) {
++                memcpy(dst + (size_t)box->y * row, src, bytes * box->height);
++            } else {
++                for (int y = 0; y < box->height; ++y) {
++                    const uint32_t out = (uint32_t)(box->y + y);
++                    const uint32_t line = e->invert ? e->h - 1 - out : out;
++                    memcpy(dst + line * row, src + (size_t)y * t->stride, bytes);
++                }
++            }
++            ok = true;
++        }
++        if (IOSurfaceUnlock(e->surface, 0, &seed) != 0) ok = false;
++    }
++    pipe->texture_unmap(pipe, t);
++    if (ok) {
++        stats.write_backs++;
++        stats.write_back_bytes += (uint64_t)bytes * box->height;
++        e->seed = seed;
++        e->seeded = true;
++    }
+ 	return ok;
+ }
+ 
+ /* the copy of surface s, made when there is none (surf_lock held) */
+ static struct ngl_surf *
+-surf_get(IOSurfaceRef s, enum pipe_format pf, uint32_t w, uint32_t h)
++surf_get(IOSurfaceRef s, enum pipe_format pf, uint32_t w, uint32_t h, bool invert)
+ {
+ 	uint32_t id = IOSurfaceGetID(s);
++	/* GLI can bind the same IOSurface on two texture names with opposite
++	 * orientations. A flipped upload must not replace the first name's
++	 * pixels, nor flip a pending write-back of an already-bound target. */
+ 	for (struct ngl_surf *e = surfs; e != NULL; e = e->next) {
+-		if (e->id == id && e->surface == s && e->format == pf && e->w == w && e->h == h) {
++		if (e->id == id && e->surface == s && e->format == pf && e->w == w && e->h == h && e->invert == invert) {
+ 			return e;
+ 		}
+ 	}
+@@ -342,10 +459,11 @@
+ 	e->h = h;
+ 	e->texel = util_format_get_blocksize(pf);
+ 	e->format = pf;
++	e->invert = invert;
+ 	e->next = surfs;
+ 	surfs = e;
+ 	nsurfs++;
+-	surf_evict();
++	e->used = rounds;
+ 	return e;
+ }
+ 
+@@ -418,15 +536,11 @@
+ 	if (name > 0 && name < NGL_NAMES) {
+ 		e = type == GL_TEXTURE ? st->tex_surf[name] : type == GL_RENDERBUFFER ? st->rb_surf[name] : NULL;
+ 	}
+-	if (e != NULL && (!e->written || e->retry)) {
+-		pthread_mutex_lock(&surf_lock);
+-		e->retry = false;
+-		if (!e->written) {
+-			e->written = true;
+-			nwritten++;
+-		}
+-		pthread_mutex_unlock(&surf_lock);
+-	}
++    if (e != NULL) {
++        pthread_mutex_lock(&surf_lock);
++        k2_track_write(e, st);
++        pthread_mutex_unlock(&surf_lock);
++    }
+ 	st->writes++;
+ }
+ 
+@@ -434,7 +548,7 @@
+ unsigned
+ ngl_surf_write_back(void)
+ {
+-	unsigned n = 0, pending = 0;
++	unsigned n = 0, pending = 0, retries = 0;
+ 	bool failed = false;
+ 	if (__atomic_load_n(&nwritten, __ATOMIC_RELAXED) == 0) {
+ 		return 0;
+@@ -447,17 +561,31 @@
+ 	for (struct ngl_surf *e = surfs; e != NULL; e = e->next) {
+ 		if (e->written) {
+ 			/* Do not replay old output over a new producer's content. */
+-			if (e->retry && (!e->refs || !e->seeded || e->seed != IOSurfaceGetSeed(e->surface))) {
++			/* A flush in a different context cannot submit our pending draws. */
++            if (e->writer && e->writer != (uintptr_t)ngl_cur && e->refs) {
++                pending++;
++                continue;
++            }
++            if (e->refresh || (e->retry && (!e->refs || !e->seeded)) ||
++                ((e->retry || k2_partial(e)) && e->seed != IOSurfaceGetSeed(e->surface))) {
++                e->refresh = true;
+ 				e->written = e->seeded = e->retry = false;
+ 				failed = true;
+ 				continue;
+ 			}
+ 			if (!surf_write_back(e)) {
++                if (e->refresh) {
++                    /* A writer changed the seed between the pre-check and lock. */
++                    e->written = e->retry = e->seeded = false;
++                    failed = true;
++                    continue;
++                }
+ 				static unsigned logged;
+ 				if (logged++ < 8) {
+ 					ngl_logc('E', "SURF", "IOSurface %u (%ux%u): write back failed", e->id, e->w, e->h);
+ 				}
+ 				failed = e->retry = true;
++                retries++;
+ 				pending++;
+ 				continue;
+ 			}
+@@ -468,7 +596,7 @@
+ 	nwritten = pending;
+ 	surf_evict();
+ 	pthread_mutex_unlock(&surf_lock);
+-	return failed ? (pending ? UINT32_MAX : UINT32_MAX - 1) : n;
++	return failed ? (retries ? UINT32_MAX : UINT32_MAX - 1) : n;
+ }
+ 
+ /*
+@@ -533,8 +661,8 @@
+ 	return err == GL_NO_ERROR;
+ }
+ 
+-bool
+-ngl_bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t plane, bool invert,
++static bool
++k2_surface(bool discard, IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t plane, bool invert,
+     const char *why)
+ {
+ 	static unsigned logged, binds;
+@@ -574,17 +702,21 @@
+ 		    screen->resource_from_handle(screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE) : NULL;
+ 	} else {
+ 		pthread_mutex_lock(&surf_lock);
+-		copy = surf_get(s, pf, (uint32_t)w, (uint32_t)h);
++		copy = surf_get(s, pf, (uint32_t)w, (uint32_t)h, invert);
+ 		if (copy != NULL) {
+ 			copy->used = rounds;
+-			if (copy->invert != invert) {
+-				copy->invert = invert;
+-				copy->seeded = false;   /* the other way up: what the resource holds is not the surface any more */
+-			}
+-			if (copy->written || (copy->seeded && IOSurfaceGetSeed(s) == copy->seed) || surf_upload(copy)) {
++			/* Discard only a private, full clear. Never discard pending writeback.
++             * Keep the cache invalid until the new pixels actually reach the surface. */
++            const bool skip = discard && !copy->written && !copy->retry;
++            if (skip) copy->refresh = false;
++            if (skip) copy->seeded = false;
++            if (skip || (!discard && (copy->written || (copy->seeded && IOSurfaceGetSeed(s) == copy->seed) || surf_upload(copy)))) {
+ 				pipe_resource_reference(&res, copy->res);
+ 				copy->refs++;
+ 			}
++			/* First acquire a reference or abandon this failed upload.
++			 * The current surface must remain live throughout the bind. */
++			if (nsurfs > SURF_MAX) surf_evict();
+ 		}
+ 		pthread_mutex_unlock(&surf_lock);
+ 	}
+@@ -655,3 +787,16 @@
+ 		glTexParameteri(target, GL_TEXTURE_SWIZZLE_A, argb ? GL_RED : GL_ALPHA);
+ 	}
+ }
++
++bool
++ngl_bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t plane, bool invert,
++    const char *why)
++{
++    return k2_surface(false, s, target, format, type, plane, invert, why);
++}
++
++bool k2_bind_clear_target(IOSurfaceRef s);
++bool k2_bind_clear_target(IOSurfaceRef s)
++{
++    return k2_surface(true, s, GL_TEXTURE_2D, GL_BGRA_EXT, GL_UNSIGNED_BYTE, 0, false, "key2-clear");
++}
+--- a/src/gallium/targets/oneios-gl/gl_core.c
++++ b/src/gallium/targets/oneios-gl/gl_core.c
+@@ -30,6 +30,7 @@
+ #include "frontend/sw_winsys.h"
+ 
+ #include "oneios_gl.h"
++static bool k2_trial(IOSurfaceRef,IOSurfaceRef);
+ 
+ #ifndef ONEIOS_GL_MESA_VERSION
+ #define ONEIOS_GL_MESA_VERSION "?"
+@@ -369,20 +370,45 @@
+ 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+ 	GLenum fbs = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+ 	GLuint prog = red_program();
+-	draw_test_frame(prog);
+-	ngl_surf_note_write(g->st);
+-	ngl_flush();
+-	glFinish();
+-	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+-	const uint8_t *base = IOSurfaceGetBaseAddress(s);
+-	size_t row = IOSurfaceGetBytesPerRow(s);
+-	/* GL row 32 from the bottom = memory row 32 (GL's origin is the first row in memory) */
+-	const uint8_t *a = base + 32 * row + 32 * 4, *b = base + 224 * row + 224 * 4;
+-	bool ok = bound && fbs == GL_FRAMEBUFFER_COMPLETE && a[2] == 255 && a[0] == 0 && b[0] == 255 && b[2] == 0;
+-	ngl_logc(ok ? 'I' : 'E', "TEST", "surface selftest (%s) bound %d fbo %#x BGRA(32,32) %02x%02x%02x%02x "
+-	    "BGRA(224,224) %02x%02x%02x%02x: %s", ngl_in_place() ? "in place" : "copied", bound, fbs, a[0], a[1], a[2],
+-	    a[3], b[0], b[1], b[2], b[3], ok ? "PASS" : "FAIL");
+-	IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
++    GLint linked = 0;
++    if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &linked);
++    bool ok = bound && fbs == GL_FRAMEBUFFER_COMPLETE && linked && glGetError() == GL_NO_ERROR;
++    /* Reuse the same storage twice to detect stale writeback and wrong BGRA order. */
++    for (unsigned pass = 0; ok && pass < 3; ++pass) {
++        if (!pass) {
++            draw_test_frame(prog);
++        } else if (pass == 1) {
++            glClearColor(0, 1, 0, 1);
++            glClear(GL_COLOR_BUFFER_BIT);
++        } else {
++            /* Enter through the live GLI handler with an asymmetric scissor.
++             * Verify both the interior and the untouched green exterior. */
++            glEnable(GL_SCISSOR_TEST);
++            glScissor(20, 27, 31, 19);
++            glClearColor(1, 0, 0, 1);
++            ngl_h_Clear(g, GL_COLOR_BUFFER_BIT);
++            glDisable(GL_SCISSOR_TEST);
++        }
++        if (pass < 2) ngl_surf_note_write(g->st);
++        ngl_flush();
++        glFinish();
++        GLenum err = glGetError();
++        bool locked = err == GL_NO_ERROR && IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) == 0;
++        const uint8_t *base = locked ? IOSurfaceGetBaseAddress(s) : NULL;
++        size_t row = locked ? IOSurfaceGetBytesPerRow(s) : 0;
++        uint8_t a[4] = {0}, b[4] = {0};
++        ok = base && row >= 256 * 4 && row <= SIZE_MAX / 256;
++        if (ok) {
++            memcpy(a, base + 32 * row + 32 * 4, 4);
++            memcpy(b, base + 224 * row + 224 * 4, 4);
++            const uint8_t red[4] = {0,0,255,255}, blue[4] = {255,0,0,255}, green[4] = {0,255,0,255};
++            ok = !memcmp(a, pass == 1 ? green : red, 4) && !memcmp(b, pass ? green : blue, 4);
++        }
++        if (locked && IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL) != 0) ok = false;
++        ngl_logc(ok ? 'I' : 'E', "TEST",
++            "KEY2 surface pass=%u fbo=%#x err=%#x locked=%d BGRA=%02x%02x%02x%02x/%02x%02x%02x%02x %s",
++            pass+1, fbs, err, locked, a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3],ok ? "PASS":"FAIL");
++    }
+ 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+ 	glDeleteFramebuffers(1, &fbo);
+ 	ngl_h_DeleteTextures(g, 1, &tex);
+@@ -430,14 +456,15 @@
+ #endif
+ }
+ 
+-/* Standalone KEY2 probe only. Require both pixel tests before opening GL. */
++/* KEY2 20F66. XNU separately opts the compositor into discovery. */
++extern void k2_ui_ready_after_tests(void);
+ bool
+ ngl_gate(const char *prog, const char *bundle_dir, const char **why)
+ {
+ 	*why = NULL;
+-	if (!prog || strcmp(prog, "key2-fd-probe") || !bundle_dir ||
++	if (!prog || (strcmp(prog, "key2-fd-probe") && strcmp(prog, "backboardd")) || !bundle_dir ||
+ 	    !ngl_env_on("ONEIOS_GL", true)) {
+-		*why = "KEY2 probe only";
++		*why = "not a KEY2 GL client";
+ 		return false;
+ 	}
+ 	char path[700];
+@@ -450,16 +477,26 @@
+ 		*why = ngl_no_screen_why();
+ 		return false;
+ 	}
+-	const bool pre = true;
++	if (ngl_soft() || strcmp(ngl_screen_name(), "FD512") != 0) {
++        *why = "expected hardware FD512";
++        return false;
++    }
++    const bool pre = true;
+ 	if (pre) {
+ 		double t0 = ms_now();
+ 		IOSurfaceRef s = new_surface(256, 256);
+ 		bool tri = ngl_selftest();
+ 		bool surf = tri && s != NULL && ngl_surface_selftest(s);
++        if (surf && !strcmp(prog,"key2-fd-probe")) {
++            IOSurfaceRef extra=new_surface(256,256);
++            surf=extra && k2_trial(extra,s);
++            if (extra) CFRelease(extra);
++            ngl_logc(surf?'I':'E',"TEST","KEY2-43F fd-probe layers=%s",surf?"PASS":"FAIL");
++        }
+ 		if (s != NULL) {
+ 			CFRelease(s);
+ 		}
+-		ngl_logc(tri && surf ? 'I' : 'E', "GATE", "preflight %s: screen %s, triangle %s, IOSurface %s, %.0f ms",
++		ngl_logc(tri && surf ? 'I' : 'E', "GATE", "KEY2-CA20-v1 client=%s preflight %s: screen %s, triangle %s, IOSurface %s, %.0f ms", prog,
+ 		    tri && surf ? "PASS" : "FAIL", ngl_screen_name(), tri ? "PASS" : "FAIL", surf ? "PASS" : "FAIL",
+ 		    ms_now() - t0);
+ 		if (!(tri && surf)) {
+@@ -467,6 +504,7 @@
+ 			return false;
+ 		}
+ 	}
++    if (!strcmp(prog, "backboardd")) k2_ui_ready_after_tests();
+ 	return true;
+ }
+ 
+@@ -481,13 +519,20 @@
+ 	IOSurfaceRef s = screen ? new_surface(256, 256) : NULL;
+ 	bool tri = screen && ngl_selftest();
+ 	bool surf = tri && s != NULL && ngl_surface_selftest(s);
++    IOSurfaceRef second=surf && !ngl_soft() && !strcmp(ngl_screen_name(),"FD512") ? new_surface(256,256):NULL;
++    bool layers=surf && second && k2_trial(second,s);
++    if (second) CFRelease(second);
++    ngl_logc(layers?'I':'E',"TEST","KEY2-43F layers=%s",layers?"PASS":"FAIL");
+ 	if (s != NULL) {
+ 		CFRelease(s);
+ 	}
+ 	if (report != NULL && size > 0) {
+-		snprintf(report, size, "%s; screen %s%s; triangle %s; IOSurface %s (%s)", ngl_version(),
++		snprintf(report, size, "%s; screen %s%s; triangle %s; IOSurface %s (%s) layers %s", ngl_version(),
+ 		    screen ? ngl_screen_name() : "none: ", screen ? "" : ngl_no_screen_why(), tri ? "PASS" : "FAIL",
+-		    surf ? "PASS" : "FAIL", ngl_in_place() ? "in place" : "copied");
+-	}
+-	return screen && tri && surf ? 0 : 1;
+-}
++		    surf ? "PASS" : "FAIL", ngl_in_place() ? "in place" : "copied", layers ? "PASS":"FAIL");
++	}
++	return screen && tri && surf && layers ? 0 : 1;
++}
++
++#include "athena43f/k2_pass.c"
++#include "athena43f/probe.c"
+--- a/src/gallium/targets/oneios-gl/view.c
++++ b/src/gallium/targets/oneios-gl/view.c
+@@ -74,6 +74,13 @@
+  * The first is said, and the rate at the 600th and every 3600th after (with the copies' bytes).
+  */
+ static unsigned frames;
++static unsigned k2_commits;
++static int k2_ui_ready;
++void k2_ui_ready_after_tests(void);
++void k2_ui_ready_after_tests(void)
++{
++    __atomic_store_n(&k2_ui_ready, 1, __ATOMIC_RELEASE);
++}
+ static double first_frame_ms;
+ 
+ static bool
+@@ -89,11 +96,22 @@
+ 		if (st) st->writes = 0;
+ 		return false;
+ 	}
++	/* A parked draw has no output. Don't count it as a compositor frame. */
++	if (st && ngl_cur->view && !ngl_cur->view_surface && !back) st->writes = 0;
+ 	if (st == NULL || st->writes == 0) {
+ 		return true;
+ 	}
+ 	st->writes = 0;
+-	unsigned n = __atomic_add_fetch(&frames, 1, __ATOMIC_RELAXED);
++	if (back && __atomic_load_n(&k2_ui_ready, __ATOMIC_ACQUIRE)) {
++        unsigned writes = __atomic_add_fetch(&k2_commits, 1, __ATOMIC_RELAXED);
++        if (writes == 1 || !(writes & 255u)) {
++            struct ngl_surf_stats ss;
++            ngl_surf_stats(&ss);
++            ngl_logc('I', "GLI", "K2F UI writes=%u total_copy_KiB=%llu", writes,
++                (unsigned long long)(ss.write_back_bytes >> 10));
++        }
++    }
++    unsigned n = __atomic_add_fetch(&frames, 1, __ATOMIC_RELAXED);
+ 	double now = ms_now();
+ 	if (n == 1) {
+ 		first_frame_ms = now;
+@@ -276,6 +294,34 @@
+ 	return true;
+ }
+ 
++/*
++ * A swap hands the storage to Core Animation even if a new drawable isn't
++ * available immediately. Dropping just view_surface leaves the renderbuffer
++ * and the copy cache pointing at the submitted IOSurface. In particular an
++ * ordinary glFlush after the next clear would overwrite a queued frame.
++ *
++ * Untrack the old surface and replace the storage of this RB (including in
++ * existing FBOs) with private scratch. RGBA4 is a GLES2+ core format and is
++ * deliberately distinct from the BGRA drawable's RGBA8 internal format,
++ * so Mesa cannot take the same-allocation shortcut. Keep this path cold.
++ * No implicit discard is permitted on an actual retained drawable.
++ */
++static void
++k2_park_drawable(struct ngl_gli *g)
++{
++	GLuint rb = g->view_rb;
++	ngl_surf_forget_renderbuffer(g->st, rb);
++	if (rb && glIsRenderbuffer(rb)) {
++		GLint saved = 0;
++		glGetIntegerv(GL_RENDERBUFFER_BINDING, &saved);
++		if ((GLuint)saved != rb) glBindRenderbuffer(GL_RENDERBUFFER, rb);
++		glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, 1, 1);
++		if ((GLuint)saved != rb) glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)saved);
++	}
++	CFRelease(g->view_surface);
++	g->view_surface = NULL;
++}
++
+ /* the frame line: a present's count and the rate since the first (cheap: no GL call) */
+ static void
+ frame_line(unsigned n, bool ok, uint32_t mode, struct ngl_gli *g)
+@@ -318,12 +364,10 @@
+ 		}
+ 		return false;
+ 	}
+-	/* the last present got no next drawable (view_surface cleared): get one now, before the swap */
+-	if (g->view_surface == NULL && !next_drawable(g, nw)) {
+-		static int logged;
+-		if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) {
+-			ngl_logc('W', "VIEW", "present: still no drawable from CA: frame not presented (retried at every present)");
+-		}
++	if (g->view_surface == NULL) {
++		/* One nonblocking acquire attempt per present. Even when this succeeds,
++		 * the caller drew into scratch. Never queue an undrawn surface. */
++		(void)next_drawable(g, nw);
+ 		return false;
+ 	}
+ 	uint32_t mode = nw->version >= 5 && t != 0.0 ? (after_minimum ? 5 : 3) : 1;
+@@ -331,8 +375,7 @@
+ 	/* the swapped surface is CA's now: never draw into it again. No next drawable (begin_iosurface NULL, e.g. all
+ 	 * buffers out) = view_surface cleared, retried at the next present. */
+ 	if (!next_drawable(g, nw) && g->view_surface != NULL) {
+-		CFRelease(g->view_surface);
+-		g->view_surface = NULL;
++		k2_park_drawable(g);
+ 	}
+ 	frame_line(__atomic_add_fetch(&presents, 1, __ATOMIC_RELAXED), ok, mode, g);
+ 	return ok;

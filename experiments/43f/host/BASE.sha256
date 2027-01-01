@@ -1,0 +1,5 @@
+8ee451c4a6acade3f146d33dc9aaf532a3523927c19494a3d9d3fe51e663dca3  runtime/xnuhost/src/gpu3d_amdgpu/addon.rs
+28eb73a519e8b5fde676d6cc095ed89487256bfabdcddbfe694dd964ee3f8377  runtime/xnuhost/src/gpu3d_amdgpu.rs
+0f57fda274b489c67941444dc7010da0732b224b5ef35cf224aa9801c4b70a84  runtime/xnuhost/src/session/key2_fd.rs
+fc0f178c647a18e7cbf7bf13ce6afb368f365318f2545ab73e7121b175e3823c  runtime/xnuhost/src/session/board.rs
+23373001ecc5d7ad7602f5923f85d8b253274b78cfc9b4d62d2db198de4c527d  runtime/xnuhost/src/gpu3d_kgsl_svm.rs
